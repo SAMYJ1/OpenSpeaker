@@ -47,6 +47,7 @@ class Duplex:
         self.shadow = None
         self.bad_frames = 0
         self.echo_hits = 0
+        self.far_only = 0
         self.precise = False
         self.quiet = 0
         self.isolated = False
@@ -67,6 +68,25 @@ class Duplex:
         self.far.extend(x.tobytes())
         if len(self.far) > 192000:
             del self.far[:-192000]
+
+    def rearm(self):
+        self.consecutive = 0
+        self.far_only = 0
+        self.preroll.clear()
+
+    def near_speech(self, voiced):
+        # The VAD can stay high on residual far-end speech after a question.
+        # Preserve a 280 ms tail, then stop extending the user's audio with
+        # the loudspeaker alone. Real double talk reopens the segment.
+        if self.isolated:
+            return bool(voiced)
+        if self.echo >= 0.9 or (self.precise and self.near < 90):
+            self.far_only += 1
+        elif self.echo < 0.84 and self.near >= 110:
+            self.far_only = 0
+        else:
+            self.far_only = max(0, self.far_only - 1)
+        return bool(voiced) and self.far_only <= 14
 
     def stop_playback(self):
         self.far.clear()

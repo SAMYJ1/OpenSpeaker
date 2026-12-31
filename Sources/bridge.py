@@ -5,6 +5,7 @@ import json
 import time
 from collections import deque
 
+from overlap import Overlap
 from session import BridgeError, Live
 from terminal import Terminal, beep_pcm
 from wakeword import END, NATIVE, VOICE, WAKE
@@ -53,6 +54,8 @@ class Engine:
         cue=True,
         live_class=Live,
         duplex=None,
+        overlap_recognizer=None,
+        turn_model=None,
     ):
         self.io = terminal
         self.det = detector
@@ -79,6 +82,10 @@ class Engine:
         self.cue_after = 0.0
         self.duplex = duplex
         self.barge_count = 0
+        self.turn_model = turn_model
+        self.overlap_recognizer = overlap_recognizer
+        self.overlap = None
+        self.after_reply = None
 
     def state_change(self, name):
         if self.state != name:
@@ -98,6 +105,7 @@ class Engine:
             self.emit("speaker", value)
             return
         if name == "task_takeover":
+            self.drop_overlap()
             self.io.flush()
             if self.duplex:
                 self.duplex.stop_playback()
@@ -184,32 +192,120 @@ class Engine:
         self.state_change("connecting")
         self.connecting = asyncio.create_task(self.connect(self.live))
 
+    def drop_overlap(self):
+        if self.overlap:
+            self.overlap.close()
+        if self.overlap or self.after_reply:
+            self.emit("overlap", "")
+        self.overlap = None
+        self.after_reply = None
+
     def during_reply(self, pcm, now):
-        # The old playback is cancelled, never a running task. Keep the words
-        # leading up to VAD's decision, so short follow-ups retain their onset.
-        clean = self.duplex.process(pcm)
+        # Keep playback and the echo reference alive until a full utterance
+        # warrants an interruption. Nothing here is sent to a model or a task.
+        clean = self.duplex.process(pcm) if self.out_speech else self.duplex.residual(pcm)
         flags = self.det.push(clean)
+        if self.overlap:
+            if flags & (END | NATIVE) and self.duplex.echo < 0.56:
+                self.ended = True
+                return
+            voiced = bool(flags & VOICE)
+            self.overlap.push(clean, self.duplex.near_speech(voiced) if self.out_speech else voiced)
+            return
         prior = self.duplex.consider(clean, flags & VOICE, flags & (END | NATIVE | WAKE))
         if not prior:
             return
-        self.io.flush()
-        self.duplex.stop_playback()
-        self.live.interrupt()
-        self.barge_count += 1
-        self.emit("barge", self.barge_count)
-        self.playing = False
-        self.out_speech = False
-        self.ignore_until = 0
-        self.buffer.clear()
         if flags & (END | NATIVE):
             self.ended = True
             return
-        self.prev_voice = True
+        rec = self.overlap_recognizer or getattr(self.live, "recognizer", None)
+        if rec and self.turn_model:
+            self.overlap = Overlap(rec, prior, self.turn_model)
+            self.emit("overlap", "listening")
+            self.window.last = now
+
+    def release_playback(self, now):
+        self.out_speech = False
+        if self.duplex:
+            self.duplex.stop_playback()
+        self.io.flush()
+        self.playing = False
+        self.det.reset()
+        self.buffer.clear()
+        self.prev_voice = False
         self.window.replied(now)
+        self.utterance = 0
+        self.ignore_until = now + 0.09
+
+    def send_followup(self, turn):
+        self.emit("overlap", "")
         self.utterance = 1
-        self.state_change("listening")
-        for frame in prior:
-            self.live.mic.push(frame)
+        self.state_change("waiting")
+        self.live.submit_overlap(turn)
+
+    def cut_answer(self, now):
+        self.live.interrupt()
+        self.barge_count += 1
+        self.emit("barge", self.barge_count)
+        self.io.flush()
+        self.duplex.stop_playback()
+        self.out_speech = False
+        self.playing = False
+        self.ignore_until = 0
+        self.prev_voice = False
+        self.buffer.clear()
+        self.window.replied(now)
+        self.utterance = 0
+
+    def resolve_overlap(self, now, finished):
+        before = self.overlap.hint
+        item = self.overlap.poll()
+        if not item:
+            if self.overlap.hint != before:
+                self.emit("overlap", self.overlap.hint)
+            return False
+        if item.kind == "pause":
+            self.after_reply = None
+            if not finished:
+                self.cut_answer(now)
+            else:
+                self.release_playback(now)
+            # Do not reset VAD, the candidate, or its audio on an early pause.
+            self.state_change("listening")
+            self.emit("overlap", "paused")
+            return False
+        paused = self.overlap.paused
+        self.overlap.close()
+        self.overlap = None
+        self.duplex.rearm()
+        self.det.reset()
+        if paused:
+            self.window.replied(now)
+            if item.kind in ("keep", "stop"):
+                self.emit("overlap", "")
+                if item.kind == "stop":
+                    self.emit("user", item.text)
+                self.state_change("listening")
+            else:
+                self.send_followup(item)
+            return False
+        if item.kind in ("keep", "later"):
+            if item.kind == "later":
+                self.after_reply = item
+            self.emit("overlap", "queued" if self.after_reply else "")
+            return True
+        self.after_reply = None
+        if not finished:
+            self.cut_answer(now)
+        else:
+            self.release_playback(now)
+        if item.kind == "stop":
+            self.emit("overlap", "")
+            self.emit("user", item.text)
+            self.state_change("listening")
+        else:
+            self.send_followup(item)
+        return False
 
     def frame(self, pcm):
         if len(pcm) != 640:
@@ -217,7 +313,7 @@ class Engine:
         now = self.now()
         if self.ended:
             return
-        if self.out_speech:
+        if self.out_speech or self.overlap:
             if self.duplex and self.live and self.live.active:
                 self.during_reply(pcm, now)
             return
@@ -263,6 +359,7 @@ class Engine:
 
     async def reset(self):
         self.ended = True
+        self.drop_overlap()
         self.cue_after = 0
         self.buffer.clear()
         self.prev_voice = False
@@ -311,21 +408,20 @@ class Engine:
                 self.buffer.clear()
                 self.ignore_until = now + 0.22
                 self.playing = True
-        if self.out_speech:
-            if getattr(self.live, "local_speaking", False):
+        if self.out_speech or self.overlap:
+            finished = not self.out_speech or (
+                not getattr(self.live, "local_speaking", False)
+                and now - self.recent_audio > 0.85
+                and self.io.pending() <= 0.002
+            )
+            if self.overlap and not self.resolve_overlap(now, finished):
                 return
-            if now - self.recent_audio > 0.85 and self.io.pending() <= 0.002:
-                self.out_speech = False
-                if self.duplex:
-                    self.duplex.stop_playback()
-                self.io.flush()
-                self.playing = False
-                self.det.reset()
-                self.buffer.clear()
-                self.prev_voice = False
-                self.window.replied(now)
-                self.utterance = 0
-                self.ignore_until = now + 0.09
+            if finished:
+                self.release_playback(now)
+                if self.after_reply:
+                    item, self.after_reply = self.after_reply, None
+                    self.send_followup(item)
+                    return
                 if self.window.one and not getattr(self.live, "voice_confirmation", False):
                     await self.reset()
                     return
@@ -339,7 +435,9 @@ class Engine:
                 if self.live.remote_wait:
                     age = now - self.live.remote_since
                     if getattr(self.live, "task_audio", False) and age > 14:
-                        raise BridgeError("GPT-Live 未返回任务语音。请核对窗口里的回执，未重复提交。")
+                        raise BridgeError(
+                            "GPT-Live 未返回任务语音。请核对窗口里的回执，未重复提交。"
+                        )
                     if age > 45:
                         raise BridgeError("问答未返回音频，请重新唤醒。")
                 if self.state != "connecting":

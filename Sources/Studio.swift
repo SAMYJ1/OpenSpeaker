@@ -26,6 +26,7 @@ final class Studio: ObservableObject {
   @Published var taskFailure = false
   @Published var focusID = ""
   @Published var updating = false
+  @Published var overlap = ""
   @Published var interruptions = 0
   @Published var speakerLabel = ""
   @Published var refreshed = false
@@ -46,7 +47,7 @@ final class Studio: ObservableObject {
     case "connecting": return "已唤醒，连接 Codex"
     case "listening": return "请说话"
     case "waiting": return "等待回答"
-    case "speaking": return "正在回答"
+    case "speaking": return ["listening", "question", "later"].contains(overlap) ? "边说边听" : "正在回答"
     default: return "麦克风已关闭"
     }
   }
@@ -67,6 +68,7 @@ final class Studio: ObservableObject {
     }
     message = ""
     interruptions = 0
+    overlap = ""
     speakerLabel = ""
     busy = true
     stopping = false
@@ -181,6 +183,7 @@ final class Studio: ObservableObject {
       let text = o["value"] as? String ?? ""
       switch k {
       case "speaker": speakerLabel = text
+      case "overlap": overlap = text
       case "barge": interruptions = o["value"] as? Int ?? 0
       case "state":
         if text != phase { seconds = 0 }
@@ -308,8 +311,8 @@ struct MainView: View {
       return "语音在本机合成 · 普通问答只发文字给 Codex"
     }
     return control
-      ? "GPT-Live 会接收问答语音和脱敏的任务播报文字，含确认前的短预览"
-      : "GPT-Live 会接收唤醒后的问答语音"
+      ? "GPT-Live 接收问答语音、插话文字与脱敏任务播报，含待确认预览"
+      : "GPT-Live 接收唤醒后的问答语音及插话文字"
   }
   var statusColor: Color { model.listening ? .blue : accent }
   var guide: String {
@@ -317,9 +320,16 @@ struct MainView: View {
     case "standby": return "本地识别中 · 说「" + firstName + "」或其他已设称呼"
     case "connecting": return "开口内容会在连接后发送。也可以等提示音再说。"
     case "listening":
+      if model.overlap == "paused" { return "已停播，继续听你说" }
       return model.seconds > 0 ? "可直接追问 · " + String(model.seconds) + " 秒后回到待机" : "连续说话时无需重复名字"
     case "waiting": return model.speakerLabel.isEmpty ? "正在识别" : "正在准备回答"
-    case "speaking": return duplex ? "可以直接插话，或说「停一下」" : "请在回答播完后继续"
+    case "speaking":
+      if model.overlap == "listening" { return "正在判断是否需要暂停" }
+      if model.overlap == "question" { return "正在识别追问" }
+      if model.overlap == "later" { return "正在听你的下一条问题" }
+      if model.overlap == "keep" { return "正在继续回答" }
+      if model.overlap == "queued" { return "已记下追问，这段说完后回答" }
+      return duplex ? "允许自然插话 · 简短回应不会自动打断" : "请在回答播完后继续"
     case "checking", "preparing", "permission": return "仅使用已配对的 USB 输入和输出"
     default: return control ? "本地唤醒 · 任务和问答使用同一种声音" : "本地唤醒 · 只进行语音问答"
     }
@@ -429,7 +439,7 @@ struct MainView: View {
         Spacer()
         Toggle("读出进展摘要", isOn: $details).disabled(!control)
         Spacer()
-        Toggle("允许插话", isOn: $duplex).help("尽量消除回声后识别新问题。若持续误触，可暂时关闭。")
+        Toggle("智能插话", isOn: $duplex).help("由本机语义模型实时判断。明确要求让出话头会先停播，简短回应会继续播放，追问也可以稍后回答。")
       }.disabled(model.busy).controlSize(.small)
       Label(speechNote, systemImage: voice == "melo" ? "desktopcomputer" : "waveform")
         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -438,7 +448,7 @@ struct MainView: View {
       HStack {
         Text("本次对话").font(.headline)
         if model.interruptions > 0 {
-          Text("插话 \(model.interruptions) 次").font(.caption).foregroundStyle(.secondary)
+          Text("打断 \(model.interruptions) 次").font(.caption).foregroundStyle(.secondary)
         }
         Text(control ? "任务提交需要确认" : "仅语音问答").font(.caption).foregroundStyle(.secondary)
         Spacer()
@@ -450,7 +460,7 @@ struct MainView: View {
             if model.history.isEmpty {
               Text(
                 control
-                  ? "试着说「\(firstName)，有哪些任务在跑？」\n可直接插话「第一个任务进度怎么样？」"
+                  ? "试着说「\(firstName)，有哪些任务在跑？」\n试着插话「嗯，你继续」或「第一个进展怎么样？」"
                   : "试着说「\(firstName)，记住数字二十七。」\n等回答结束再问「刚才的数字是多少？」"
               )
               .foregroundStyle(.secondary).lineSpacing(3).frame(

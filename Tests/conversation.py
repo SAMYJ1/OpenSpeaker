@@ -13,6 +13,7 @@ from bridge import Engine
 from echo import Duplex
 from local_voice import Melo
 from router import Recognizer, RoutedVoice
+from semantic import TurnModel
 from session import Codex
 from tasks import Task, Tasks
 from text_chat import TextClient
@@ -20,8 +21,9 @@ from voice_check import Probe, sample, transcribe
 from wakeword import DEFAULT_NAME, Detector
 
 
-async def check(assets, local):
+async def check(assets, local, stop_first=False):
     lib = C.CDLL(str(assets / "lib/libSpeakerHub.dylib"))
+    turns = TurnModel(lib, assets / "intent")
     rec = Recognizer(lib, assets / "asr")
     det = Detector(lib, assets / "kws", DEFAULT_NAME)
     speaker = Melo(lib, assets / "tts") if local else None
@@ -31,7 +33,7 @@ async def check(assets, local):
         "小白小白",
         "请记住数字是二十七，只回答好的。",
         "现在有哪些任务在跑？",
-        "第一个进展怎么样？",
+        "停一下，帮我看第一个任务进度怎么样了？" if stop_first else "第一个进展怎么样？",
         "刚才我说的数字是多少？请只说数字。",
         "结束对话",
     ]
@@ -54,13 +56,25 @@ async def check(assets, local):
         io = Probe()
         start = time.monotonic()
         log = []
+        cut = []
 
         def observe(k, v):
-            if k in ("user", "assistant", "barge", "speaker", "state"):
+            if k == "barge":
+                cut.append(len(io.reply))
+            if k in ("user", "assistant", "barge", "speaker", "state", "overlap"):
                 print(round(time.monotonic() - start, 2), k, v, flush=True)
                 log.append((k, v))
 
-        engine = Engine(io, det, client, observe, cue=False, live_class=create, duplex=Duplex())
+        engine = Engine(
+            io,
+            det,
+            client,
+            observe,
+            cue=False,
+            live_class=create,
+            duplex=Duplex(),
+            turn_model=turns,
+        )
 
         async def frames(data):
             t = time.monotonic()
@@ -84,10 +98,25 @@ async def check(assets, local):
             assert engine.live and engine.live.active
             for i in range(1, 5):
                 offset = len(io.reply)
-                await frames(audio[i])
+                if i == 3:
+                    if stop_first:
+                        await frames(audio[i][:44800])
+                        assert cut and not engine.out_speech, (
+                            "pause directive waited for the sentence"
+                        )
+                        assert engine.overlap and not tasks.fetch.await_count
+                        await frames(audio[i][44800:])
+                    else:
+                        await frames(audio[i][:32000])
+                        assert not cut and len(io.reply) > offset + 9600 and engine.out_speech
+                        await frames(audio[i][32000:])
+                    await wait(lambda: bool(cut))
+                    offset = cut[0]
+                else:
+                    await frames(audio[i])
                 await wait(lambda offset=offset: len(io.reply) - offset > 21000)
                 if i == 2:
-                    await frames(bytes(25600))  # Interrupt after one second of the spoken list.
+                    await frames(bytes(25600))  # Start talking over the spoken list.
                     assert engine.out_speech
                 else:
                     await wait(
@@ -121,6 +150,7 @@ async def check(assets, local):
             if speaker:
                 speaker.close()
             rec.close()
+            turns.close()
             det.close()
 
 
@@ -129,5 +159,6 @@ if __name__ == "__main__":
     p.add_argument("--assets", required=True, type=Path)
     p.add_argument("--local", action="store_true")
     p.add_argument("--subscription", required=True, action="store_true")
+    p.add_argument("--stop-first", action="store_true")
     args = p.parse_args()
-    asyncio.run(check(args.assets.resolve(), args.local))
+    asyncio.run(check(args.assets.resolve(), args.local, args.stop_first))

@@ -14,6 +14,7 @@ from bridge import Engine, send
 from echo import Duplex
 from local_voice import Melo
 from router import Recognizer, RoutedVoice
+from semantic import TurnModel
 from session import BridgeError, Codex
 from task_intent import Intent
 from tasks import Tasks
@@ -58,7 +59,7 @@ class Hub:
                     self.next_refresh = time.monotonic() + 12
 
     async def microphone(self, config):
-        client = rec = det = io = speaker = None
+        client = rec = det = io = speaker = turns = None
         temp = tempfile.TemporaryDirectory(prefix="openspeaker-voice-")
         try:
             self.send("state", "preparing")
@@ -75,8 +76,10 @@ class Hub:
             if voice not in ("codex", "melo"):
                 raise BridgeError("请先选择语音引擎。")
             local = voice == "melo"
-            if routing or local:
+            if routing or local or config.get("duplex", True):
                 rec = await asyncio.to_thread(Recognizer, lib, ASSETS / "asr")
+            if config.get("duplex", True):
+                turns = await asyncio.to_thread(TurnModel, lib, ASSETS / "intent")
             if local:
                 speaker = Melo(lib, ASSETS / "tts")
                 await asyncio.to_thread(speaker.open)
@@ -118,6 +121,8 @@ class Hub:
                 int(config.get("seconds", 45)),
                 bool(config.get("cue", True)),
                 duplex=Duplex() if config.get("duplex", True) else None,
+                overlap_recognizer=rec,
+                turn_model=turns,
                 **kw,
             )
             self.engine = e
@@ -183,6 +188,8 @@ class Hub:
                 await asyncio.to_thread(rec.close)
             if speaker:
                 await asyncio.to_thread(speaker.close)
+            if turns:
+                await asyncio.to_thread(turns.close)
             temp.cleanup()
             self.send("stopped", True)
 

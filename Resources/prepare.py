@@ -14,9 +14,9 @@ manifest = json.loads((base / "dependencies.json").read_text())
 target = Path(sys.argv[1]).resolve()
 cache = Path(sys.argv[2]).resolve()
 cache.mkdir(exist_ok=True, parents=True)
-for name in ("native-tts", "kws", "vad", "sense", "tts"):
-    o = manifest[name]
-    p = cache / (name + (".onnx" if name == "vad" else ".tar.bz2"))
+for name, o in manifest.items():
+    plain = o.get("folder")
+    p = cache / (name if plain else name + (".onnx" if name == "vad" else ".tar.bz2"))
     if not p.exists():
         subprocess.run(
             [
@@ -40,6 +40,13 @@ for name in ("native-tts", "kws", "vad", "sense", "tts"):
     if p.stat().st_size != o["bytes"] or hashlib.sha256(p.read_bytes()).hexdigest() != o["sha256"]:
         raise ValueError("integrity failed: " + str(p))
     print("verified", name, flush=True)
+    if plain:
+        if plain not in ("lib", "intent") or Path(name).name != name:
+            raise ValueError("invalid dependency destination")
+        dest = target / plain
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(p, dest / name)
+        continue
     if name == "vad":
         shutil.copyfile(p, target / "kws" / "silero.onnx")
         continue

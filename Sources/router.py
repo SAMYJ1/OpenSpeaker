@@ -132,6 +132,20 @@ class RoutedVoice:
         self.interrupted = True
         self.allow_query_correction = False
 
+    def submit_overlap(self, turn):
+        # The previous readback can have a cancelled asyncio task to unwind.
+        # Never let its cleanup clear the state of the new answer.
+        previous = self.dispatch
+
+        async def run():
+            if previous and not previous.done():
+                await asyncio.gather(previous, return_exceptions=True)
+            if not self.done:
+                self.interrupted = True  # never take a confirmation heard over playback
+                await self._answer(b"", turn.text)
+
+        self.dispatch = asyncio.create_task(run())
+
     def flush_sentence(self):
         if self.done or self.busy or self.mic.empty() or self.remote_wait:
             return
@@ -241,27 +255,22 @@ class RoutedVoice:
         finally:
             self.local_speaking = False
 
-    async def _answer(self, pcm):
+    async def _answer(self, pcm, text=None):
+        overlap = text is not None
         try:
-            text = await asyncio.to_thread(self.recognizer.decode, pcm)
+            if text is None:
+                text = await asyncio.to_thread(self.recognizer.decode, pcm)
             if self.done:
                 return
             self.tasks.expire()
             action = intent(text, self.tasks.pending is not None) if self.controls else None
             if self.controls and not action and not self.tasks.draft and not self.tasks.pending:
                 action = self.read_query(text)
-            if not text or text in ("嗯。", "。", "啊。"):
+            if not text or not any(char.isalnum() for char in text):
                 self.signal("resumed", "")
                 return
             was_barge = self.interrupted
             self.interrupted = False
-            if re.fullmatch(
-                r"(?:请|先|好)?(?:停|停下|别说了|不要说了|不用说了|先别说了|打住|等一下|等一等|停一下|停止播报|暂停一下|不用继续说了)[。！!，,. ]*",
-                text,
-            ):
-                self.signal("user", text)
-                self.signal("resumed", "")
-                return
             if was_barge and self.tasks.pending and action and action.op.startswith("confirm"):
                 self.signal("user", text)
                 await self._speak("为避免误操作，请等提示结束再确认。")
@@ -303,8 +312,12 @@ class RoutedVoice:
             self.task_audio = False
             remote.reading = False
             self.signal("speaker", "问答 · GPT-Live")
-            self.allow_query_correction = self.controls
+            self.allow_query_correction = self.controls and not overlap
             self._waiting()
+            if overlap:
+                self.signal("user", text[:380])
+                await remote.ask_overlap(text)
+                return
             for pos in range(0, len(pcm), 640):
                 while self.remote.mic.queue.qsize() > 280 and not self.done:
                     await asyncio.sleep(0.02)

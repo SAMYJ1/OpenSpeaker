@@ -195,7 +195,7 @@ class Codex:
                 "clientInfo": {
                     "name": "openspeaker",
                     "title": "OpenSpeaker",
-                    "version": "0.3.0",
+                    "version": "0.3.1",
                 },
                 "capabilities": {"experimentalApi": True},
             },
@@ -359,8 +359,27 @@ class Live:
                 "用户已插话。立即停止上一段回答，保持安静，等待下一次输入。无需回应本条通知。",
             )
 
+    async def ask_overlap(self, text):
+        # Replaying a multi-clause interruption as live audio can let the peer
+        # reply to the opening clause before it hears the actual question.
+        await self.send_complete(text, readback=False)
+
+    def submit_overlap(self, turn):
+        async def submit():
+            try:
+                self.signal("user", turn.text[:380])
+                await self.ask_overlap(turn.text)
+            except (BridgeError, TimeoutError, OSError):
+                self.fail("插话未能送达，请再问一次。")
+
+        self.tasks = [t for t in self.tasks if not t.done()]
+        self.tasks.append(asyncio.create_task(submit()))
+
     async def narrate(self, text):
         """Only app-generated, filtered readbacks. Never send a raw task record."""
+        await self.send_complete(text, readback=True)
+
+    async def send_complete(self, text, readback):
         if self.done or not self.active:
             raise BridgeError("实时语音已停止，任务结果请看窗口。")
         if self.stop_notice:
@@ -369,14 +388,21 @@ class Live:
         if self.done:
             return
         self.mic.clear()
-        self.reading = True
+        self.reading = readback
         if self.suppressed_at is not None:
             self.resume_after = time.monotonic() + 0.35
-            self.resume_text = self.matching(text)[:14]
+            self.resume_text = self.matching(text)[:14] if readback else "*"
             self.resume_prefix = ""
             self.resume_buffer.clear()
         # An accepted append is not a playback receipt. The router separately
         # waits for non-silent audio, and surfaces failure without a voice switch.
+        if not readback:
+            await self.append_text(
+                "user",
+                "这是我刚刚插话说的完整内容。上一段回答已经停止，请直接用语音回答我接下来的问题，无需回应停播这件事。"
+                + text[:800],
+            )
+            return
         await self.append_text(
             "user",
             "本地播报请求。请立即只朗读下面引号内的原文，保留编号、状态和否定词。"
@@ -408,7 +434,7 @@ class Live:
         if not isinstance(fragment, str):
             return
         self.resume_prefix = (self.resume_prefix + self.matching(fragment))[-24:]
-        if not new_turn and self.resume_text[:2] not in self.resume_prefix:
+        if not new_turn and self.reading and self.resume_text[:2] not in self.resume_prefix:
             return
         self.suppressed_at = None
         self.resume_text = ""

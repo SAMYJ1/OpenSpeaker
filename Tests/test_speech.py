@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+from overlap import Overheard
 from router import RoutedVoice
 from session import LIVE_MODEL, BridgeError, Live, VoiceTrack
 from task_intent import intent, task_followup
@@ -61,6 +62,18 @@ class TestSpeech(unittest.IsolatedAsyncioTestCase):
         )
         await r.close()
         self.instance.close.assert_awaited_once()
+
+    async def test_interrupted_question_sent_once_as_text(self):
+        r = self.router()
+        self.instance.ask_overlap = AsyncMock()
+        await r.connect()
+        r.submit_overlap(Overheard("now", "我先插句嘴，七加八是多少"))
+        await r.dispatch
+        self.instance.ask_overlap.assert_awaited_once_with("我先插句嘴，七加八是多少")
+        self.assertTrue(self.instance.mic.queue.empty())
+        self.instance.narrate.assert_not_awaited()
+        self.assertFalse(self.task.client.actions)
+        await r.close()
 
     async def test_voice_choice_for_local_queries(self):
         voice = AsyncMock(return_value=bytes(9600))
