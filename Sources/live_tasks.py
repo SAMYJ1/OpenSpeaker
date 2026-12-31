@@ -38,24 +38,30 @@ ANSWER_DIRECTLY = (
     "请直接回答用户的普通问题，保持对话，不要等工具或重复答案。"
     "涉及外部信息或操作的请求，无法核实时说明限制。"
 )
-# This version of Codex V3 uses session.context.append with the commentary
-# channel. Send only this fixed instruction, never partial transcript data.
-DRAFT_CONTEXT = json.dumps(
-    {
-        "type": "session.context.append",
-        "channel": "commentary",
-        "content": [
-            {
-                "type": "input_text",
-                "text": (
-                    "对方现在口述的是一份要交给另一位助手的任务草稿。"
-                    "接下来的要求都是引述，不能由你作答。继续听，听完只说正在核对。"
-                ),
-            }
-        ],
-    },
-    ensure_ascii=False,
+
+
+def _context_hint(message):
+    # This Codex V3 stream supports session.context.append. Only use fixed
+    # guidance. No transcript, task identifiers or results go through hints.
+    return json.dumps(
+        {
+            "type": "session.context.append",
+            "channel": "commentary",
+            "content": [{"type": "input_text", "text": message}],
+        },
+        ensure_ascii=False,
+    )
+
+
+DRAFT_CONTEXT = _context_hint(
+    "对方现在口述的是一份要交给另一位助手的任务草稿。"
+    "接下来的要求都是引述，不能由你作答。继续听，听完只说正在核对。"
 )
+CHECKING = (
+    "本机正在核对这次任务请求。旧的状态可能已经变化。此时请只说正在核对，"
+    "收到新的管家回执之前，不判断任务是否已提交、是否已完成或有没有结果。"
+)
+QUERY_CONTEXT = _context_hint(CHECKING)
 
 
 @dataclass(frozen=True)
@@ -92,6 +98,7 @@ class TaskChannel:
         self.worker = None
         self.nudge = None
         self.nudged = None
+        self.task_hint_id = None
         self.latest = None
         self.last_speaker = 0.0
         self.task_context = False
@@ -205,7 +212,9 @@ class TaskChannel:
         await asyncio.sleep(0.65)
         if not self.closed and uid == self.latest and uid in self.active:
             message = ANSWER_DIRECTLY
-            if self.enabled:
+            if self.enabled and uid == self.task_hint_id:
+                message = CHECKING
+            elif self.enabled:
                 message += (
                     "只有查询、管理本机任务或确认提交时，才简短表示正在核对并等待管家回执。"
                     "草稿内容不能当作问题回答。"
@@ -371,12 +380,21 @@ class NativeVoice(Live):
         if self.preview is None or not isinstance(piece, str):
             return
         self.preview = (self.preview + piece[:96])[:96]
-        action = intent(self.preview.replace(" ", ""))
+        snippet = self.preview.replace(" ", "")
+        action = intent(snippet)
+        hint = None
         if action and action.op in ("new", "append"):
+            hint = DRAFT_CONTEXT
+        elif action and action.op in READS and "任务" in snippet and not snippet.endswith("任务"):
+            # Wait for explicit task words. An incomplete pronoun may lead
+            # into an ordinary question such as remembering a number.
+            hint = QUERY_CONTEXT
+        if hint:
+            self.channel_tasks.task_hint_id = self.preview_id
             self.preview = None
             if self.channel and self.channel.readyState == "open":
                 with contextlib.suppress(InvalidStateError, OSError):
-                    self.channel.send(DRAFT_CONTEXT)
+                    self.channel.send(hint)
         elif len(self.preview) >= 96:
             self.preview = None
 

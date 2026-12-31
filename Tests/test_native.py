@@ -272,6 +272,31 @@ class NativeTaskRouting(unittest.IsolatedAsyncioTestCase):
             finally:
                 await v.close()
 
+    async def test_task_query_waits_for_a_fresh_result_while_number_recall_stays_ordinary(self):
+        messages = []
+        v = NativeVoice(SimpleNamespace(handler=None), Mock(), Mock(), self.t)
+        v.active = True
+        v.channel = SimpleNamespace(readyState="open", send=messages.append)
+        v.channel_tasks.publish = self.receipt
+        try:
+            for n, end in enumerate(("数字是多少", "任务完成了吗")):
+                key = str(n)
+                v.channel_tasks.input(False, False)
+                v.channel_tasks.input(True, False)
+                turn = {"id": key, "role": "user", "transcript": "刚才那个"}
+                v.transport_event({"type": "turn.created", "turn": turn})
+                v.transport_event({"type": "turn.delta", "turn_id": key, "delta": end})
+                self.assertEqual(len(messages), n)
+                if n:
+                    v.transport_event({"type": "delegation.created"})
+                    await v.channel_tasks.nudge
+                    self.assertNotIn("直接回答", self.receipt.await_args.args[0])
+                    self.assertIn("核对", self.receipt.await_args.args[0])
+            self.assertFalse(self.t.client.actions)
+            self.t.fetch.assert_not_awaited()
+        finally:
+            await v.close()
+
     async def test_late_screen_receipt_not_replayed_after_wake(self):
         hub = self.hub()
         await self.hear("新建任务，生成周末活动清单")
