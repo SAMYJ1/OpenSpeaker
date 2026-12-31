@@ -8,7 +8,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from bridge import Codex, Engine
+from bridge import Engine
+from session import Codex
 from wakeword import DEFAULT_NAME, END, NATIVE, WAKE, Detector, aliases
 
 

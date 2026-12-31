@@ -119,11 +119,8 @@ int mb_detect(MBDetector *d, const int16_t *pcm, int n, int enableKWS) {
     return (d->speech ? 1 : 0) | match;
 }
 
-#ifdef MB_TEST_ASR
-/* Only used to verify synthetic speech in the developer test harness. */
-int mb_decode(const char *dir, const int16_t *pcm, int n, char *out, int limit) {
-    if (n < 1 || n > 16000 * 80)
-        return 0;
+// Immutable local recognizer. Decoding is serialized on a worker, off the audio thread.
+const SherpaOnnxOfflineRecognizer *mb_recognizer_new(const char *dir) {
     char model[4096], tok[4096];
     snprintf(model, sizeof model, "%s/model.int8.onnx", dir);
     snprintf(tok, sizeof tok, "%s/tokens.txt", dir);
@@ -137,15 +134,22 @@ int mb_decode(const char *dir, const int16_t *pcm, int n, char *out, int limit) 
     c.model_config.num_threads = 3;
     c.model_config.provider = "cpu";
     c.decoding_method = "greedy_search";
-    const SherpaOnnxOfflineRecognizer *r = SherpaOnnxCreateOfflineRecognizer(&c);
-    if (!r)
+    return SherpaOnnxCreateOfflineRecognizer(&c);
+}
+void mb_recognizer_free(const SherpaOnnxOfflineRecognizer *r) {
+    if (r)
+        SherpaOnnxDestroyOfflineRecognizer(r);
+}
+int mb_recognize(const SherpaOnnxOfflineRecognizer *r, const int16_t *pcm, int n, char *out,
+                 int limit) {
+    if (!r || n < 1 || n > 16000 * 80 || !pcm || !out || limit <= 0)
         return 0;
+    out[0] = 0;
     const SherpaOnnxOfflineStream *s = SherpaOnnxCreateOfflineStream(r);
     float *samples = calloc(n, sizeof(float));
     if (!s || !samples) {
         if (s)
             SherpaOnnxDestroyOfflineStream(s);
-        SherpaOnnxDestroyOfflineRecognizer(r);
         free(samples);
         return 0;
     }
@@ -160,7 +164,11 @@ int mb_decode(const char *dir, const int16_t *pcm, int n, char *out, int limit) 
         SherpaOnnxDestroyOfflineRecognizerResult(result);
     free(samples);
     SherpaOnnxDestroyOfflineStream(s);
-    SherpaOnnxDestroyOfflineRecognizer(r);
     return 1;
 }
-#endif
+int mb_decode(const char *dir, const int16_t *pcm, int n, char *out, int limit) {
+    const SherpaOnnxOfflineRecognizer *r = mb_recognizer_new(dir);
+    int result = mb_recognize(r, pcm, n, out, limit);
+    mb_recognizer_free(r);
+    return result;
+}

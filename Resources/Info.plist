@@ -7,10 +7,10 @@
 <key>CFBundleExecutable</key><string>OpenSpeaker</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>OpenSpeaker.icns</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.2.0</string>
+<key>CFBundleVersion</key><string>2</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>
-<key>NSMicrophoneUsageDescription</key><string>使用 USB 音箱在本地检测唤醒词。唤醒后将对话语音传给通过 ChatGPT 登录的 Codex。</string>
+<key>NSMicrophoneUsageDescription</key><string>USB 音箱在本地检测唤醒词和任务口令。普通问答发送语音，确认任务后发送任务文字。</string>
 </dict></plist>

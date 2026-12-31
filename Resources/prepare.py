@@ -15,8 +15,6 @@ target = Path(sys.argv[1]).resolve()
 cache = Path(sys.argv[2]).resolve()
 cache.mkdir(exist_ok=True, parents=True)
 for name in ("native", "kws", "vad", "sense"):
-    if name == "sense" and "--test-asr" not in sys.argv:
-        continue
     o = manifest[name]
     p = cache / (name + (".onnx" if name == "vad" else ".tar.bz2"))
     if not p.exists():

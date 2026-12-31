@@ -1,0 +1,267 @@
+"""App-owned task service. Ending a voice session or closing the mic leaves tasks running."""
+
+import asyncio
+import contextlib
+import ctypes as C
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from bridge import Engine, send
+from router import Recognizer, RoutedVoice
+from session import BridgeError, Codex
+from task_intent import Intent
+from tasks import Tasks
+from terminal import XiaoAIUSB
+from wakeword import DEFAULT_NAME, Detector
+
+ASSETS = Path(__file__).resolve().parent.parent / "assets"
+
+
+class Hub:
+    def __init__(self, workspace, emit=send):
+        self.send = emit
+        self.tasks = Tasks(workspace, emit)
+        self.voice = None
+        self.stop = asyncio.Event()
+        self.engine = None
+        self.shutting_down = False
+        self.action = None
+        self.monitor = None
+        self.next_refresh = 0
+
+    async def observe(self):
+        while True:
+            try:
+                await asyncio.wait_for(self.tasks.dirty.wait(), timeout=1)
+            except TimeoutError:
+                pass
+            fired = self.tasks.dirty.is_set()
+            self.tasks.dirty.clear()
+            self.tasks.expire()
+            if self.tasks.ready and not self.tasks.lock.locked():
+                now = time.monotonic()
+                if fired or now >= self.next_refresh:
+                    if fired:
+                        await asyncio.sleep(0.25)
+                    try:
+                        async with self.tasks.lock:
+                            await self.tasks.refresh()
+                    except (OSError, TimeoutError, BridgeError, ValueError):
+                        self.send("taskError", "任务状态暂未刷新。上次记录可能过时。")
+                    self.next_refresh = time.monotonic() + 12
+
+    async def microphone(self, config):
+        client = rec = det = io = None
+        temp = tempfile.TemporaryDirectory(prefix="openspeaker-voice-")
+        try:
+            self.send("state", "preparing")
+            io = XiaoAIUSB(
+                ASSETS / "lib/libaudio.dylib",
+                min(0.65, max(0.02, float(config.get("volume", 0.3)))),
+            )
+            if not io.device():
+                raise BridgeError("请通过 USB 连接一台小爱音箱 Pro。")
+            lib = C.CDLL(str(ASSETS / "lib/libSpeakerHub.dylib"))
+            det = Detector(lib, ASSETS / "kws", config.get("name", DEFAULT_NAME))
+            routing = config.get("tasks", True)
+            if routing:
+                rec = await asyncio.to_thread(Recognizer, lib, ASSETS / "asr")
+            if self.stop.is_set():
+                return
+            self.send("state", "checking")
+            client = Codex(Path(temp.name))
+            opening = asyncio.create_task(client.open())
+            stopping = asyncio.create_task(self.stop.wait())
+            await asyncio.wait([opening, stopping], return_when=asyncio.FIRST_COMPLETED)
+            if self.stop.is_set():
+                opening.cancel()
+                await asyncio.gather(opening, return_exceptions=True)
+                return
+            stopping.cancel()
+            await opening
+            self.send("account", client.plan)
+            self.tasks.details = bool(config.get("details", False))
+            self.tasks.ordered = []
+            self.tasks.last_focus = None
+
+            def factory(c, signal, audio):
+                return RoutedVoice(c, signal, audio, self.tasks, rec)
+
+            kw = {"live_class": factory} if routing else {}
+            e = Engine(
+                io,
+                det,
+                client,
+                self.send,
+                config.get("mode", "chat"),
+                int(config.get("seconds", 45)),
+                bool(config.get("cue", True)),
+                **kw,
+            )
+            self.engine = e
+            if self.stop.is_set():
+                return
+            io.open()
+            self.send("device", True)
+            e.start()
+            start = prev = check = level = time.monotonic()
+            limit = max(15, min(3600, int(config.get("limit", 900))))
+            peak = 0
+            live_time = 0
+            while not self.stop.is_set():
+                now = time.monotonic()
+                if now - check > 0.55:
+                    if not io.alive() or now - prev > 3.5:
+                        raise BridgeError("USB 音箱连接已断开或收音暂停。")
+                    check = now
+                if now - start >= limit:
+                    break
+                for _ in range(6):
+                    b = io.read()
+                    if b is None:
+                        break
+                    prev = now
+                    peak = max(peak, max(map(abs, memoryview(b).cast("h")), default=0))
+                    e.frame(b)
+                await e.tick()
+                if now - level >= 0.15:
+                    if e.live and (not routing or getattr(e.live, "remote", None)):
+                        live_time += now - level
+                    if live_time >= 300:
+                        raise BridgeError("本次累计实时问答已达 5 分钟，已停止监听。")
+                    self.send("level", round(peak / 32768, 3))
+                    level = now
+                    peak = 0
+                await asyncio.sleep(0.01)
+        except BridgeError as err:
+            self.send("error", str(err))
+        except (ValueError, KeyError) as err:
+            self.send(
+                "error",
+                str(err)[:100]
+                if any("\u4e00" <= s <= "\u9fff" for s in str(err))
+                else "语音设置无效。",
+            )
+        except Exception as err:  # noqa: BLE001
+            self.send("error", "语音未连接 · " + type(err).__name__)
+        finally:
+            if io:
+                io.close()
+            self.tasks.forget_voice()
+            if self.engine:
+                try:
+                    await self.engine.reset()
+                finally:
+                    self.engine = None
+            if client:
+                await client.close()
+            if det:
+                det.close()
+            if rec:
+                await asyncio.to_thread(rec.close)
+            temp.cleanup()
+            self.send("stopped", True)
+
+    async def screen(self, msg):
+        self.send("updating", True)
+        try:
+            cmd = msg.get("cmd")
+            if cmd == "refresh":
+                async with self.tasks.lock:
+                    await self.tasks.refresh()
+                self.next_refresh = time.monotonic() + 12
+                return
+            if cmd not in {"new", "status", "append", "cancel", "confirm"}:
+                return
+            explicit = None
+            if cmd in {"append", "status"}:
+                explicit = (msg.get("id") or "", msg.get("turn") or "")
+                if not any(
+                    t.id == explicit[0] and t.turn == explicit[1] for t in self.tasks.snapshot
+                ):
+                    raise BridgeError("列表已更新，请重新选择任务。")
+            if cmd == "cancel" and (
+                not self.tasks.pending or self.tasks.pending.key != msg.get("key")
+            ):
+                return
+            action = Intent(
+                cmd, msg.get("key", "") if cmd == "confirm" else str(msg.get("text", ""))[:610]
+            )
+            result = await self.tasks.handle(action, "screen", explicit)
+            self.send("taskInfo", result)
+        except (OSError, TimeoutError, BridgeError, ValueError) as exc:
+            self.send(
+                "taskError",
+                str(exc)
+                if isinstance(exc, BridgeError)
+                else "请求没有可靠回执，请刷新后核实；不会自动重发。",
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.send("taskError", "任务处理异常 · " + type(exc).__name__)
+        finally:
+            self.send("updating", False)
+
+    def accept(self, msg):
+        cmd = msg.get("cmd")
+        if cmd == "start" and (not self.voice or self.voice.done()):
+            self.stop = asyncio.Event()
+            self.voice = asyncio.create_task(self.microphone(msg))
+        elif cmd == "stop":
+            self.stop.set()
+            if self.engine:
+                self.engine.ended = True
+        elif cmd == "end":
+            if self.engine:
+                self.engine.ended = True
+        elif cmd == "quit":
+            self.shutting_down = True
+        elif cmd in ("refresh", "new", "append", "status", "confirm", "cancel"):
+            if not self.action or self.action.done():
+                self.action = asyncio.create_task(self.screen(msg))
+            else:
+                self.send("taskError", "正在处理上一条操作。")
+
+    async def serve(self):
+        loop = asyncio.get_running_loop()
+        rd = asyncio.StreamReader(limit=16384)
+        tp, _ = await loop.connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(rd), sys.stdin.buffer
+        )
+        self.monitor = asyncio.create_task(self.observe())
+        try:
+            while not self.shutting_down:
+                line = await rd.readline()
+                if not line:
+                    break
+                try:
+                    msg = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(msg, dict):
+                    self.accept(msg)
+        finally:
+            tp.close()
+            self.stop.set()
+            self.monitor.cancel()
+            if self.voice:
+                await asyncio.gather(self.voice, return_exceptions=True)
+            if self.action:
+                await asyncio.gather(self.action, return_exceptions=True)
+            await self.tasks.client.close()
+            await asyncio.gather(self.monitor, return_exceptions=True)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    workspace = Path.home() / "Library/Application Support/OpenSpeaker/Tasks"
+    try:
+        asyncio.run(Hub(workspace).serve())
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+    except Exception as exc:  # noqa: BLE001
+        with contextlib.suppress(BrokenPipeError):
+            send("error", "服务已停止 · " + type(exc).__name__)

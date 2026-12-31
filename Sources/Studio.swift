@@ -20,6 +20,14 @@ final class Studio: ObservableObject {
   @Published var history: [Utterance] = []
   @Published var busy = false
   @Published var stopping = false
+  @Published var cards: [CodexTask] = []
+  @Published var proposal: Proposal?
+  @Published var taskInfo = ""
+  @Published var taskFailure = false
+  @Published var focusID = ""
+  @Published var updating = false
+  @Published var refreshed = false
+  @Published var partialStatus = false
   private var partial = Data()
   private var token = UUID()
   private var child: Process?
@@ -59,17 +67,46 @@ final class Studio: ObservableObject {
     busy = true
     stopping = false
     phase = "permission"
-    token = UUID()
     let id = token
     Task {
       let allowed = await AVCaptureDevice.requestAccess(for: .audio)
       guard id == self.token, self.busy, !self.stopping else { return }
       guard allowed else {
         self.message = "麦克风未授权。可在系统设置的「隐私与安全性 → 麦克风」中开启。"
-        self.finish()
+        self.micDown()
         return
       }
-      self.launch(config, id)
+      self.phase = "preparing"
+      var msg = config
+      msg["cmd"] = "start"
+      self.submit(msg)
+    }
+  }
+  func reload() { submit(["cmd": "refresh"]) }
+  func action(_ op: String, task: CodexTask? = nil, text: String = "") {
+    var packet: [String: Any] = ["cmd": op, "text": text]
+    if let t = task {
+      packet["id"] = t.id
+      packet["turn"] = t.turn
+    }
+    submit(packet)
+  }
+  func decision(_ item: Proposal, _ yes: Bool) {
+    guard item.key == proposal?.key else { return }
+    submit(["cmd": yes ? "confirm" : "cancel", "key": item.key])
+  }
+  private func submit(_ config: [String: Any]) {
+    if let p = child, p.isRunning {
+      do {
+        var data = try JSONSerialization.data(withJSONObject: config)
+        data.append(10)
+        try writer?.write(contentsOf: data)
+      } catch {
+        taskInfo = "指令未确认，刷新后再检查。"
+        taskFailure = true
+      }
+    } else {
+      launch(config, token)
     }
   }
   private func launch(_ config: [String: Any], _ id: UUID) {
@@ -95,7 +132,6 @@ final class Studio: ObservableObject {
     writer = input.fileHandleForWriting
     reader = output.fileHandleForReading
     partial = Data()
-    phase = "preparing"
     account = ""
     seconds = 0
     reader?.readabilityHandler = { [weak self] handle in
@@ -147,6 +183,36 @@ final class Studio: ObservableObject {
       case "level": peak = min(1, (o["value"] as? Double ?? 0) * 4)
       case "remaining": seconds = o["value"] as? Int ?? 0
       case "error": message = text
+      case "stopped": micDown()
+      case "updating": updating = o["value"] as? Bool ?? false
+      case "tasks":
+        if let box = o["value"] as? [String: Any], let values = box["cards"],
+          let data = try? JSONSerialization.data(withJSONObject: values),
+          let list = try? JSONDecoder().decode([CodexTask].self, from: data)
+        {
+          cards = list
+          refreshed = true
+          partialStatus = (box["partial"] as? Bool) ?? false
+        }
+      case "focus":
+        if let v = o["value"] as? [String: Any],
+          let d = try? JSONSerialization.data(withJSONObject: v),
+          let f = try? JSONDecoder().decode(CodexTask.self, from: d)
+        {
+          focusID = f.id
+          if let n = cards.firstIndex(where: { $0.id == f.id }) { cards[n] = f }
+        }
+      case "proposal":
+        if let obj = o["value"] as? [String: Any],
+          let d = try? JSONSerialization.data(withJSONObject: obj)
+        {
+          proposal = try? JSONDecoder().decode(Proposal.self, from: d)
+        } else {
+          proposal = nil
+        }
+      case "taskError", "taskInfo":
+        taskFailure = k == "taskError"
+        taskInfo = text
       case "user", "assistant":
         history.append(.init(who: k == "user" ? "你" : "Codex", text: text))
         if history.count > 28 { history.removeFirst() }
@@ -161,32 +227,36 @@ final class Studio: ObservableObject {
     child = nil
     reader = nil
     writer = nil
+    token = UUID()
+    updating = false
+    proposal = nil
+    cards = []
+    refreshed = false
+    focusID = ""
+    micDown()
+  }
+  private func micDown() {
     phase = "off"
     busy = false
     peak = 0
     stopping = false
     seconds = 0
   }
-  func endTurn() {
-    if child?.isRunning == true { try? writer?.write(contentsOf: Data("end\n".utf8)) }
-  }
+  func endTurn() { if busy { submit(["cmd": "end"]) } }
   func stop() {
-    if !busy { return }
-    stopping = true
-    guard let p = child, p.isRunning else {
-      token = UUID()
-      finish()
+    if !busy || stopping { return }
+    if phase == "permission" {
+      micDown()
       return
     }
-    try? writer?.write(contentsOf: Data("stop\n".utf8))
-    let current = token
-    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-      if self?.token == current && p.isRunning { p.terminate() }
-    }
+    stopping = true
+    if child?.isRunning == true { submit(["cmd": "stop"]) } else { micDown() }
   }
   func shutdown() {
-    if let p = child, p.isRunning { p.terminate() }
-    try? writer?.close()
+    if let p = child, p.isRunning {
+      submit(["cmd": "quit"])
+      try? writer?.close()
+    }
   }
 }
 struct Pulse: View {
@@ -216,6 +286,8 @@ struct MainView: View {
   @AppStorage("volume-v1") private var volume = 0.33
   @AppStorage("cue-v1") private var cue = true
   @AppStorage("limit-v1") private var limit = 900
+  @AppStorage("task-controls-v2") private var control = true
+  @AppStorage("read-progress-v2") private var details = true
   let accent = Color(red: 0.02, green: 0.50, blue: 0.46)
   var firstName: String {
     wake.split(whereSeparator: { "、，,/;；".contains($0) }).first.map(String.init) ?? "小白小白"
@@ -227,10 +299,10 @@ struct MainView: View {
     case "connecting": return "开口内容会在连接后发送。也可以等提示音再说。"
     case "listening":
       return model.seconds > 0 ? "可直接追问 · " + String(model.seconds) + " 秒后回到待机" : "连续说话时无需重复名字"
-    case "waiting": return "已使用订阅语音 · 不转用 API Key"
+    case "waiting": return control ? "核对指令与任务状态" : "等待订阅语音回答"
     case "speaking": return "请在回答播完后继续"
     case "checking", "preparing", "permission": return "仅使用已配对的 USB 输入和输出"
-    default: return "待机在本地检测 · 唤醒后语音传给 ChatGPT"
+    default: return control ? "任务口令在本机识别 · 普通问答使用订阅语音" : "本地唤醒 · 只进行语音问答"
     }
   }
   var body: some View {
@@ -266,7 +338,7 @@ struct MainView: View {
             } else {
               model.start([
                 "name": wake, "mode": mode, "seconds": window, "cue": cue, "volume": volume,
-                "limit": limit,
+                "limit": limit, "tasks": control, "details": details,
               ])
             }
           } label: {
@@ -316,10 +388,15 @@ struct MainView: View {
             .monospacedDigit()
         }
       }.disabled(model.busy)
+      HStack {
+        Toggle("识别任务口令", isOn: $control)
+        Spacer()
+        Toggle("读出进展摘要", isOn: $details).disabled(!control)
+      }.disabled(model.busy).controlSize(.small)
       Divider()
       HStack {
         Text("本次对话").font(.headline)
-        Text("仅问答 · 不执行电脑操作").font(.caption).foregroundStyle(.secondary)
+        Text(control ? "任务提交需要确认" : "仅语音问答").font(.caption).foregroundStyle(.secondary)
         Spacer()
         Button("清空") { model.history = [] }.disabled(model.history.isEmpty)
       }
@@ -327,9 +404,13 @@ struct MainView: View {
         ScrollView {
           VStack(alignment: .leading, spacing: 9) {
             if model.history.isEmpty {
-              Text("试着说「\(firstName)，记住一个数字，二十七。」\n等回答结束，接着问「刚才的数字是多少？」")
-                .foregroundStyle(.secondary).lineSpacing(3).frame(
-                  maxWidth: .infinity, alignment: .leading)
+              Text(
+                control
+                  ? "试着说「\(firstName)，有哪些任务在跑？」\n等回答结束，接着问「第一个任务进度怎么样？」"
+                  : "试着说「\(firstName)，记住数字二十七。」\n等回答结束再问「刚才的数字是多少？」"
+              )
+              .foregroundStyle(.secondary).lineSpacing(3).frame(
+                maxWidth: .infinity, alignment: .leading)
             }
             ForEach(model.history) { u in
               HStack(alignment: .top, spacing: 12) {
@@ -347,7 +428,7 @@ struct MainView: View {
       Text("使用订阅额度 · 单次会话至多 3 分钟 · 说「结束对话」回到待机")
         .font(.caption).foregroundStyle(.secondary)
     }.padding(22).frame(
-      minWidth: 485, idealWidth: 535, maxWidth: 750, minHeight: 618, idealHeight: 665
+      minWidth: 485, idealWidth: 535, maxWidth: 700, minHeight: 640, idealHeight: 710
     )
     .onAppear { model.refresh() }
   }
@@ -359,14 +440,19 @@ class Delegate: NSObject, NSApplicationDelegate {
   func applicationDidFinishLaunching(_ n: Notification) {
     NSApp.setActivationPolicy(.regular)
     let w = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 540, height: 675),
+      contentRect: NSRect(x: 0, y: 0, width: 955, height: 711),
       styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false
     )
     w.isReleasedWhenClosed = false
-    w.title = "OpenSpeaker · USB 语音"
-    w.contentView = NSHostingView(rootView: MainView(model: studio))
-    w.setContentSize(NSSize(width: 540, height: 675))
-    w.contentMinSize = NSSize(width: 492, height: 630)
+    w.title = "OpenSpeaker · 对话与任务"
+    let main = HStack(spacing: 0) {
+      MainView(model: studio)
+      Divider()
+      TaskPanel(studio: studio)
+    }
+    w.contentView = NSHostingView(rootView: main)
+    w.setContentSize(NSSize(width: 955, height: 711))
+    w.contentMinSize = NSSize(width: 882, height: 663)
     w.center()
     w.makeKeyAndOrderFront(nil)
     window = w
@@ -384,6 +470,20 @@ class Delegate: NSObject, NSApplicationDelegate {
     ] { edit.submenu?.addItem(withTitle: text, action: Selector(action), keyEquivalent: k) }
     NSApp.mainMenu = menu
     NSApp.activate(ignoringOtherApps: true)
+  }
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    if studio.cards.contains(where: { $0.managed && $0.running }) || studio.updating {
+      let alert = NSAlert()
+      alert.messageText = "仍有任务正在运行"
+      alert.informativeText = "退出可能会打断 OpenSpeaker 启动的工作。只关闭麦克风可以让这些任务继续。"
+      alert.addButton(withTitle: "保留任务")
+      alert.addButton(withTitle: "仍然退出")
+      if alert.runModal() == .alertFirstButtonReturn {
+        window.makeKeyAndOrderFront(nil)
+        return .terminateCancel
+      }
+    }
+    return .terminateNow
   }
   func applicationWillTerminate(_ n: Notification) { studio.shutdown() }
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }

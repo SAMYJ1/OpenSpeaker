@@ -1,18 +1,13 @@
 """Local wake, post-wake speech gate and subscription voice session lifecycle."""
 
 import asyncio
-import contextlib
-import ctypes as C
 import json
-import sys
-import tempfile
 import time
 from collections import deque
-from pathlib import Path
 
-from session import BridgeError, Codex, Live
-from terminal import Terminal, XiaoAIUSB, beep_pcm
-from wakeword import DEFAULT_NAME, END, NATIVE, VOICE, WAKE, Detector
+from session import BridgeError, Live
+from terminal import Terminal, beep_pcm
+from wakeword import END, NATIVE, VOICE, WAKE
 
 
 class Window:
@@ -80,6 +75,7 @@ class Engine:
         self.playing = False
         self.now = time.monotonic
         self.fault = None
+        self.cue_after = 0.0
 
     def state_change(self, name):
         if self.state != name:
@@ -98,10 +94,19 @@ class Engine:
         if name in ("user", "assistant"):
             self.emit(name, value)
             return
+        if name == "connecting_voice":
+            self.state_change("connecting")
+            return
+        if name == "forwarded":
+            self.state_change("waiting")
+            self.window.last = self.now()
+            return
         if name == "ready":
             now = self.now()
             self.window.last = now
-            if self.cue and not self.prev_voice and not self.utterance:
+            if self.cue and getattr(self.live, "defer_cue", False):
+                self.cue_after = now + 0.38
+            elif self.cue and not self.prev_voice and not self.utterance:
                 self.io.write(beep_pcm())
                 self.ignore_until = now + 0.22
                 self.playing = True
@@ -174,12 +179,15 @@ class Engine:
         if flags & END:
             self.ended = True
             return
+        if getattr(self.live, "busy", False) or getattr(self.live, "remote_wait", False):
+            return
         # Only the post-trigger buffer can be submitted. Empty RTC packets contain silence.
         voice = bool(flags & VOICE)
         if not voice:
             self.prev_voice = False
             self.buffer.append(pcm)
             return
+        self.cue_after = 0
         self.window.speak(now)
         if not self.prev_voice:
             self.utterance += 1
@@ -193,6 +201,7 @@ class Engine:
 
     async def reset(self):
         self.ended = True
+        self.cue_after = 0
         self.buffer.clear()
         self.prev_voice = False
         self.out_speech = False
@@ -231,7 +240,16 @@ class Engine:
             return
         if not self.live.active:
             return
+        if self.cue_after and now >= self.cue_after and not self.out_speech:
+            self.cue_after = 0
+            if not self.prev_voice and not self.utterance:
+                self.io.write(beep_pcm())
+                self.buffer.clear()
+                self.ignore_until = now + 0.22
+                self.playing = True
         if self.out_speech:
+            if getattr(self.live, "local_speaking", False):
+                return
             if now - self.recent_audio > 0.85 and self.io.pending() <= 0.002:
                 self.out_speech = False
                 self.io.flush()
@@ -242,13 +260,21 @@ class Engine:
                 self.window.replied(now)
                 self.utterance = 0
                 self.ignore_until = now + 0.09
-                if self.window.one:
+                if self.window.one and not getattr(self.live, "voice_confirmation", False):
                     await self.reset()
                     return
                 self.state_change("listening")
             return
         if self.prev_voice:
             return
+        if hasattr(self.live, "flush_sentence"):
+            self.live.flush_sentence()
+            if self.live.busy or self.live.remote_wait:
+                if self.live.remote_wait and now - self.live.remote_since > 45:
+                    raise BridgeError("问答未返回音频，请重新唤醒。")
+                if self.state != "connecting":
+                    self.state_change("waiting")
+                return
         remaining = int(self.window.remaining(now) + 0.99)
         if remaining <= 0:
             await self.reset()
@@ -264,106 +290,3 @@ def send(k, v):
     print(
         json.dumps({"event": k, "value": v}, ensure_ascii=False, separators=(",", ":")), flush=True
     )
-
-
-async def run(io, det, cwd, cfg, emit=send):
-    stop = asyncio.Event()
-    client = Codex(cwd)
-    engine = Engine(io, det, client, emit, cfg["mode"], int(cfg["seconds"]), bool(cfg["cue"]))
-    loop = asyncio.get_running_loop()
-
-    def cancel():
-        line = sys.stdin.buffer.readline()
-        if not line or line.strip() == b"stop":
-            stop.set()
-        elif line.strip() == b"end":
-            engine.ended = True
-
-    loop.add_reader(sys.stdin.fileno(), cancel)
-    try:
-        emit("state", "checking")
-        opening = asyncio.create_task(client.open())
-        stopping = asyncio.create_task(stop.wait())
-        await asyncio.wait([opening, stopping], return_when=asyncio.FIRST_COMPLETED)
-        if stop.is_set():
-            opening.cancel()
-            await asyncio.gather(opening, return_exceptions=True)
-            return
-        stopping.cancel()
-        await opening
-        emit("account", client.plan)
-        io.open()
-        emit("device", True)
-        engine.start()
-        start = prev = check = level = time.monotonic()
-        peak = 0
-        live_time = 0
-        while not stop.is_set():
-            now = time.monotonic()
-            if now - check > 0.55:
-                if not io.alive() or now - prev > 2.5:
-                    raise BridgeError("USB 音箱连接已断开或收音暂停。")
-                check = now
-            if now - start >= cfg["limit"]:
-                break
-            for _ in range(6):
-                b = io.read()
-                if b is None:
-                    break
-                prev = now
-                peak = max(peak, max(map(abs, memoryview(b).cast("h")), default=0))
-                engine.frame(b)
-            await engine.tick()
-            if now - level >= 0.15:
-                if engine.live:
-                    live_time += now - level
-                if live_time >= 300:
-                    raise BridgeError("本次语音累计已达 5 分钟，已停止。")
-                emit("level", round(peak / 32768, 3))
-                level = now
-                peak = 0
-            await asyncio.sleep(0.01)
-    finally:
-        loop.remove_reader(sys.stdin.fileno())
-        io.close()
-        try:
-            await engine.reset()
-        finally:
-            await client.close()
-            det.close()
-
-
-async def main():
-    # The only application input is a small set of local preferences, never credentials.
-    cfg = json.loads(sys.stdin.buffer.readline(4096))
-    cfg["limit"] = max(15, min(3600, int(cfg.get("limit", 900))))
-    root = Path(__file__).resolve().parent.parent
-    folder = root / "assets"
-    io = XiaoAIUSB(
-        folder / "lib/libaudio.dylib", min(0.65, max(0.02, float(cfg.get("volume", 0.3))))
-    )
-    if not io.device():
-        raise BridgeError("请用数据线连接一台小爱音箱 Pro。不会切到内置麦克风。")
-    lib = C.CDLL(str(folder / "lib/libSpeakerHub.dylib"))
-    det = Detector(lib, folder / "kws", cfg.get("name", DEFAULT_NAME))
-    with tempfile.TemporaryDirectory(prefix="openspeaker-empty-") as cwd:
-        await run(io, det, cwd, cfg)
-
-
-if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except BridgeError as e:
-        send("error", str(e))
-    except ValueError as e:
-        send(
-            "error",
-            str(e)[:84] if any("\u4e00" <= x <= "\u9fff" for x in str(e)) else "无法读取偏好设置。",
-        )
-    except BrokenPipeError:
-        pass
-    except Exception as e:  # noqa: BLE001 - redact provider details at the UI boundary
-        send("error", "本次语音未连接 · " + type(e).__name__)
-    finally:
-        with contextlib.suppress(BrokenPipeError):
-            send("stopped", True)

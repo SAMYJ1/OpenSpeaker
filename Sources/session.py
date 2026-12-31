@@ -151,6 +151,8 @@ class VoiceTrack(AudioStreamTrack):
 
 
 class Codex:
+    extra_methods: frozenset[str] = frozenset()
+
     def __init__(self, cwd):
         self.cwd = Path(cwd)
         self.proc = None
@@ -178,7 +180,7 @@ class Codex:
         await self.request(
             "initialize",
             {
-                "clientInfo": {"name": "openspeaker", "title": "OpenSpeaker", "version": "0.1.0"},
+                "clientInfo": {"name": "openspeaker", "title": "OpenSpeaker", "version": "0.2.0"},
                 "capabilities": {"experimentalApi": True},
             },
         )
@@ -197,7 +199,7 @@ class Codex:
         self.proc.stdin.write((json.dumps(data, separators=(",", ":")) + "\n").encode())
 
     async def request(self, method, params, limit=12):
-        if method not in {
+        if method not in self.extra_methods and method not in {
             "initialize",
             "account/read",
             "account/rateLimits/read",
@@ -205,7 +207,7 @@ class Codex:
             "thread/realtime/start",
             "thread/realtime/stop",
         }:
-            raise BridgeError("此版仅支持语音会话。")
+            raise BridgeError("本连接未授权该操作。")
         self.seq += 1
         number = self.seq
         f = asyncio.get_running_loop().create_future()
