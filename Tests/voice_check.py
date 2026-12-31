@@ -81,6 +81,24 @@ async def check(args):
         print("wake test", phrase, sorted(set(hits)))
         assert [z for z in hits if z] == ([event] if event else [])
     if not args.subscription:
+        # Reproduce phase-sensitive misses of the exit phrase during calls.
+        for phrase, expected in (
+            ("结束对话", END),
+            ("小爱同学", NATIVE),
+            ("介绍对话", 0),
+            ("今天天气很好", 0),
+        ):
+            audio = sample(phrase)
+            for shift in range(32):
+                det.reset()
+                x = bytes(640 * (50 + shift)) + audio
+                matches = 0
+                for i in range(0, len(x), 640):
+                    matches |= det.in_call(x[i : i + 640]) & (END | NATIVE)
+                    if matches:
+                        break
+                assert matches == expected, (phrase, shift, matches)
+            print("in-call exit detection", phrase, "32/32")
         det.close()
         return
     wave = [

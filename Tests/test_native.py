@@ -142,6 +142,17 @@ class Stream(unittest.IsolatedAsyncioTestCase):
         await self.e.tick()
         self.assertIsNone(self.e.live)
 
+    async def test_native_emergency_exit_drops_queued_audio_immediately(self):
+        self.live.mic.paused = False
+        self.live.mic.push(b"c" * 640)
+        self.e.signal("nativeEnd", True)
+        self.e.frame(b"b" * 640)
+        self.assertTrue(self.live.mic.paused)
+        self.assertTrue(self.live.mic.queue.empty())
+        await self.e.tick()
+        self.assertIsNone(self.e.live)
+        self.assertEqual(self.e.state, "standby")
+
     async def test_no_suppression_or_mic_clearing_on_receipts(self):
         c = SimpleNamespace(handler=None, request=AsyncMock())
         v = NativeVoice(c, Mock(), Mock(), None, controls=False)
@@ -384,6 +395,18 @@ class NativeTaskRouting(unittest.IsolatedAsyncioTestCase):
         await self.hear("新建任务，写三条建议", origin=False)
         self.assertIsNone(self.t.pending)
         self.receipt.assert_not_awaited()
+
+    async def test_exact_session_exit_fallback_even_with_tasks_off(self):
+        self.link.enabled = False
+        await self.hear("结束对话", origin=False)
+        await self.hear("结束对话", role="assistant")
+        await self.hear("你说结束对话是什么意思")
+        await self.hear("暂停一下，继续听")
+        self.assertNotIn(("nativeEnd", True), self.notes)
+        await self.hear("结 束 对 话。")
+        self.assertEqual(self.notes.count(("nativeEnd", True)), 1)
+        self.receipt.assert_not_awaited()
+        self.assertFalse(self.t.client.actions)
 
     async def test_creation_after_prompt_and_fresh_speech(self):
         await self.hear("新 建 任 务 ，只写一行。")

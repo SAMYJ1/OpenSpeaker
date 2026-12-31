@@ -11,9 +11,11 @@ from collections import deque
 from dataclasses import dataclass
 
 from aiortc.exceptions import InvalidStateError
+from handoff import canonical
 from narration import voice_safe
 from session import BridgeError, Live
 from task_intent import READS, intent, listed_reference, task_followup
+from wakeword import DEFAULT_STOP, STOCK_WAKE
 
 CONVERSATION = (
     "你是 OpenSpeaker 的中文全双工语音助手。自然简短对话，记住本次交流的上下文。\n"
@@ -199,6 +201,11 @@ class TaskChannel:
         # GPT-Live sometimes inserts spaces between adjacent Han characters.
         text = re.sub(r"(?<=[一-鿿])\s+(?=[一-鿿])", "", text.strip())
         self.signal("user", text[:450])
+        # Exact, explicit session exit is distinct from conversational
+        # interruption. Back up the local detector without acting on fragments.
+        if origin and canonical(text) in {DEFAULT_STOP, STOCK_WAKE}:
+            self.signal("nativeEnd", True)
+            return
         if not origin or (not self.enabled and not self.handoff):
             return
         if self.queue.full():

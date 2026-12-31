@@ -13,6 +13,7 @@ NATIVE = 8
 VOICE = 1
 DEFAULT_NAME = "小白小白、你好小白"
 DEFAULT_STOP = "结束对话"
+STOCK_WAKE = "小爱同学"
 
 
 def clean_name(name):
@@ -64,14 +65,14 @@ def aliases(value):
 
 
 def keywords(folder, word):
-    native = phones(folder, "小爱同学")
+    native = phones(folder, STOCK_WAKE)
     end = phones(folder, DEFAULT_STOP)
     reserved = {native, end, phones(folder, "小爱")}
     seen = set()
     entries = []
     for alias in aliases(word):
         sequence = phones(folder, alias)
-        if sequence in reserved or "小爱同学" in alias:
+        if sequence in reserved or STOCK_WAKE in alias:
             raise ValueError("此称呼与小爱或退出口令冲突，请换一个。")
         if sequence in seen:
             continue
@@ -101,6 +102,10 @@ class Detector:
         if r < 0:
             raise RuntimeError("关键词检测中断。")
         return r
+
+    def in_call(self, pcm):
+        # Also detect exit and the stock assistant at a second time offset.
+        return self.push(pcm, kws=2)
 
     def reset(self):
         self.lib.mb_reset(self.obj)

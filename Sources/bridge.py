@@ -60,6 +60,7 @@ class Engine:
     ):
         self.io = terminal
         self.det = detector
+        self.detect_in_call = getattr(detector, "in_call", detector.push)
         self.codex = client
         self.emit = emit
         self.cue = cue
@@ -108,6 +109,11 @@ class Engine:
             return
         if name == "failed":
             self.fault = BridgeError(value)
+            return
+        if name == "nativeEnd" and self.native:
+            self.ended = True
+            self.live.mic.paused = True
+            self.live.mic.clear()
             return
         if name in ("taskInfo", "taskError", "taskWorking", "handoff"):
             self.emit(name, value)
@@ -330,9 +336,9 @@ class Engine:
         # Only echo removal and explicit local stop / native wake precede the peer.
         if self.duplex:
             pcm = self.duplex.process(pcm) if self.out_speech else self.duplex.residual(pcm)
-        flags = self.det.push(pcm)
+        flags = self.detect_in_call(pcm)
         if flags & (END | NATIVE):
-            self.ended = True
+            self.signal("nativeEnd", True)
             return
         voice = bool(flags & VOICE)
         self.live.channel_tasks.input(voice, self.out_speech)

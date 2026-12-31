@@ -8,6 +8,9 @@
 typedef struct {
     const SherpaOnnxKeywordSpotter *spotter;
     const SherpaOnnxOnlineStream *stream;
+#ifdef __APPLE__
+    const SherpaOnnxOnlineStream *exitStream;
+#endif
     const SherpaOnnxVoiceActivityDetector *vad;
     float window[512];
     int fill;
@@ -19,6 +22,10 @@ void mb_detector_free(MBDetector *d) {
         return;
     if (d->stream)
         SherpaOnnxDestroyOnlineStream(d->stream);
+#ifdef __APPLE__
+    if (d->exitStream)
+        SherpaOnnxDestroyOnlineStream(d->exitStream);
+#endif
     if (d->spotter)
         SherpaOnnxDestroyKeywordSpotter(d->spotter);
     if (d->vad)
@@ -82,11 +89,33 @@ fail:
 void mb_reset(MBDetector *d) {
     if (!d)
         return;
+#ifdef __APPLE__
+    if (d->exitStream)
+        SherpaOnnxDestroyOnlineStream(d->exitStream);
+    d->exitStream = NULL;
+#endif
     SherpaOnnxDestroyOnlineStream(d->stream);
     d->stream = SherpaOnnxCreateKeywordStream(d->spotter);
     SherpaOnnxVoiceActivityDetectorReset(d->vad);
     d->fill = d->speech = 0;
 }
+
+static int keyword(MBDetector *d, const SherpaOnnxOnlineStream *stream, const float *buf, int n) {
+    int match = 0;
+    SherpaOnnxOnlineStreamAcceptWaveform(stream, 16000, buf, n);
+    while (SherpaOnnxIsKeywordStreamReady(d->spotter, stream)) {
+        SherpaOnnxDecodeKeywordStream(d->spotter, stream);
+        const SherpaOnnxKeywordResult *r = SherpaOnnxGetKeywordResult(d->spotter, stream);
+        if (r && r->keyword && *r->keyword) {
+            match |= !strcmp(r->keyword, "END") ? 4 : (!strcmp(r->keyword, "NATIVE") ? 8 : 2);
+            SherpaOnnxResetKeywordStream(d->spotter, stream);
+        }
+        if (r)
+            SherpaOnnxDestroyKeywordResult(r);
+    }
+    return match;
+}
+
 int mb_detect(MBDetector *d, const int16_t *pcm, int n, int enableKWS) {
     if (!d || !d->stream || !pcm || n < 1 || n > 2048)
         return -1;
@@ -104,17 +133,22 @@ int mb_detect(MBDetector *d, const int16_t *pcm, int n, int enableKWS) {
         }
     }
     if (enableKWS) {
-        SherpaOnnxOnlineStreamAcceptWaveform(d->stream, 16000, buf, n);
-        while (SherpaOnnxIsKeywordStreamReady(d->spotter, d->stream)) {
-            SherpaOnnxDecodeKeywordStream(d->spotter, d->stream);
-            const SherpaOnnxKeywordResult *r = SherpaOnnxGetKeywordResult(d->spotter, d->stream);
-            if (r && r->keyword && *r->keyword) {
-                match = !strcmp(r->keyword, "END") ? 4 : (!strcmp(r->keyword, "NATIVE") ? 8 : 2);
-                SherpaOnnxResetKeywordStream(d->spotter, d->stream);
+        match = keyword(d, d->stream, buf, n);
+#ifdef __APPLE__
+        if (enableKWS == 2) {
+            // During full-duplex calls, check exit and stock assistant wake
+            // at a second 80 ms analysis offset. Same weights and threshold.
+            // Padding stays in the detector and never delays the audio path.
+            if (!d->exitStream) {
+                d->exitStream = SherpaOnnxCreateKeywordStream(d->spotter);
+                if (!d->exitStream)
+                    return -1;
+                static const float silence[1280] = {0};
+                SherpaOnnxOnlineStreamAcceptWaveform(d->exitStream, 16000, silence, 1280);
             }
-            if (r)
-                SherpaOnnxDestroyKeywordResult(r);
+            match |= keyword(d, d->exitStream, buf, n) & (4 | 8);
         }
+#endif
     }
     return (d->speech ? 1 : 0) | match;
 }
