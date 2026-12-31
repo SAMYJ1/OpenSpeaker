@@ -26,6 +26,8 @@ final class Studio: ObservableObject {
   @Published var taskFailure = false
   @Published var focusID = ""
   @Published var updating = false
+  @Published var interruptions = 0
+  @Published var speakerLabel = ""
   @Published var refreshed = false
   @Published var partialStatus = false
   private var partial = Data()
@@ -64,6 +66,8 @@ final class Studio: ObservableObject {
       return
     }
     message = ""
+    interruptions = 0
+    speakerLabel = ""
     busy = true
     stopping = false
     phase = "permission"
@@ -176,8 +180,11 @@ final class Studio: ObservableObject {
       else { continue }
       let text = o["value"] as? String ?? ""
       switch k {
+      case "speaker": speakerLabel = text
+      case "barge": interruptions = o["value"] as? Int ?? 0
       case "state":
         if text != phase { seconds = 0 }
+        if text == "standby" || text == "listening" { speakerLabel = "" }
         phase = text
       case "account": account = text
       case "level": peak = min(1, (o["value"] as? Double ?? 0) * 4)
@@ -214,7 +221,9 @@ final class Studio: ObservableObject {
         taskFailure = k == "taskError"
         taskInfo = text
       case "user", "assistant":
-        history.append(.init(who: k == "user" ? "你" : "Codex", text: text))
+        history.append(
+          .init(
+            who: k == "user" ? "你" : (speakerLabel.hasPrefix("任务") ? "任务" : "Codex"), text: text))
         if history.count > 28 { history.removeFirst() }
       default: break
       }
@@ -287,10 +296,20 @@ struct MainView: View {
   @AppStorage("cue-v1") private var cue = true
   @AppStorage("limit-v1") private var limit = 900
   @AppStorage("task-controls-v2") private var control = true
+  @AppStorage("voice-engine-v3") private var voice = "codex"
+  @AppStorage("duplex-v1") private var duplex = true
   @AppStorage("read-progress-v2") private var details = true
   let accent = Color(red: 0.02, green: 0.50, blue: 0.46)
   var firstName: String {
     wake.split(whereSeparator: { "、，,/;；".contains($0) }).first.map(String.init) ?? "小白小白"
+  }
+  var speechNote: String {
+    if voice == "melo" {
+      return "语音在本机合成 · 普通问答只发文字给 Codex"
+    }
+    return control
+      ? "GPT-Live 会接收问答语音和脱敏的任务播报文字，含确认前的短预览"
+      : "GPT-Live 会接收唤醒后的问答语音"
   }
   var statusColor: Color { model.listening ? .blue : accent }
   var guide: String {
@@ -299,14 +318,14 @@ struct MainView: View {
     case "connecting": return "开口内容会在连接后发送。也可以等提示音再说。"
     case "listening":
       return model.seconds > 0 ? "可直接追问 · " + String(model.seconds) + " 秒后回到待机" : "连续说话时无需重复名字"
-    case "waiting": return control ? "核对指令与任务状态" : "等待订阅语音回答"
-    case "speaking": return "请在回答播完后继续"
+    case "waiting": return model.speakerLabel.isEmpty ? "正在识别" : "正在准备回答"
+    case "speaking": return duplex ? "可以直接插话，或说「停一下」" : "请在回答播完后继续"
     case "checking", "preparing", "permission": return "仅使用已配对的 USB 输入和输出"
-    default: return control ? "任务口令在本机识别 · 普通问答使用订阅语音" : "本地唤醒 · 只进行语音问答"
+    default: return control ? "本地唤醒 · 任务和问答使用同一种声音" : "本地唤醒 · 只进行语音问答"
     }
   }
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
+    VStack(alignment: .leading, spacing: 11) {
       HStack(spacing: 10) {
         Image(systemName: "hifispeaker.2.fill").font(.title2).foregroundStyle(accent)
         VStack(alignment: .leading, spacing: 3) {
@@ -328,7 +347,15 @@ struct MainView: View {
       }
       VStack(spacing: 7) {
         Pulse(active: model.busy, peak: model.peak, color: statusColor)
-        Text(model.label).font(.title2.weight(.semibold))
+        HStack(spacing: 8) {
+          Text(model.label).font(.title2.weight(.semibold))
+          if model.phase == "speaking" || model.phase == "waiting" {
+            Text(control || voice == "melo" ? model.speakerLabel : "问答 · GPT-Live").font(
+              .caption.weight(.medium)
+            )
+            .foregroundStyle(.secondary)
+          }
+        }
         Text(guide).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
         HStack {
           if model.listening { Button("结束对话") { model.endTurn() }.controlSize(.large) }
@@ -338,7 +365,8 @@ struct MainView: View {
             } else {
               model.start([
                 "name": wake, "mode": mode, "seconds": window, "cue": cue, "volume": volume,
-                "limit": limit, "tasks": control, "details": details,
+                "limit": limit, "voice": voice, "tasks": control, "details": details,
+                "duplex": duplex,
               ])
             }
           } label: {
@@ -347,20 +375,28 @@ struct MainView: View {
           }.disabled(model.stopping || (!model.busy && model.inputName.isEmpty))
             .controlSize(.large).buttonStyle(.borderedProminent).tint(model.busy ? .red : accent)
         }.padding(.top, 5)
-      }.frame(maxWidth: .infinity).padding(.vertical, 14)
+      }.frame(maxWidth: .infinity).padding(.vertical, 10)
         .background(statusColor.opacity(0.075), in: RoundedRectangle(cornerRadius: 18))
       if !model.message.isEmpty {
         Label(model.message, systemImage: "exclamationmark.circle").foregroundStyle(.red).font(
           .callout
         ).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
       }
-      Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 11) {
+      Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 9) {
         GridRow {
           Text("唤醒词").help("可以同时设 1 到 4 个唤醒词，用逗号或顿号隔开")
           TextField("例如，小白小白、你好小白", text: $wake).textFieldStyle(.roundedBorder).onChange(of: wake) {
             _, w in if w.count > 96 { wake = String(w.prefix(96)) }
           }
           Toggle("提示音", isOn: $cue).toggleStyle(.switch)
+        }
+        GridRow {
+          Text("回答声音")
+          Picker("回答声音", selection: $voice) {
+            Text("Codex · GPT-Live").tag("codex")
+            Text("本机 · MeloTTS").tag("melo")
+          }.pickerStyle(.segmented).labelsHidden().gridCellColumns(2)
+            .help("停止监听后可切换。语音不可用时会提示，不自动更换声音。")
         }
         GridRow {
           Text("会话模式")
@@ -392,10 +428,18 @@ struct MainView: View {
         Toggle("识别任务口令", isOn: $control)
         Spacer()
         Toggle("读出进展摘要", isOn: $details).disabled(!control)
+        Spacer()
+        Toggle("允许插话", isOn: $duplex).help("尽量消除回声后识别新问题。若持续误触，可暂时关闭。")
       }.disabled(model.busy).controlSize(.small)
+      Label(speechNote, systemImage: voice == "melo" ? "desktopcomputer" : "waveform")
+        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        .help("任务短标题、简短进展和确认提示都会使用所选声音。只在明确确认后才提交实际任务。请勿口述或展示机密信息。")
       Divider()
       HStack {
         Text("本次对话").font(.headline)
+        if model.interruptions > 0 {
+          Text("插话 \(model.interruptions) 次").font(.caption).foregroundStyle(.secondary)
+        }
         Text(control ? "任务提交需要确认" : "仅语音问答").font(.caption).foregroundStyle(.secondary)
         Spacer()
         Button("清空") { model.history = [] }.disabled(model.history.isEmpty)
@@ -406,7 +450,7 @@ struct MainView: View {
             if model.history.isEmpty {
               Text(
                 control
-                  ? "试着说「\(firstName)，有哪些任务在跑？」\n等回答结束，接着问「第一个任务进度怎么样？」"
+                  ? "试着说「\(firstName)，有哪些任务在跑？」\n可直接插话「第一个任务进度怎么样？」"
                   : "试着说「\(firstName)，记住数字二十七。」\n等回答结束再问「刚才的数字是多少？」"
               )
               .foregroundStyle(.secondary).lineSpacing(3).frame(
@@ -424,11 +468,11 @@ struct MainView: View {
         }.onChange(of: model.history.last?.id) { _, id in
           if let id = id { proxy.scrollTo(id, anchor: .bottom) }
         }
-      }.frame(minHeight: 82)
+      }.frame(minHeight: 72)
       Text("使用订阅额度 · 单次会话至多 3 分钟 · 说「结束对话」回到待机")
         .font(.caption).foregroundStyle(.secondary)
     }.padding(22).frame(
-      minWidth: 485, idealWidth: 535, maxWidth: 700, minHeight: 640, idealHeight: 710
+      minWidth: 485, idealWidth: 535, maxWidth: 700, minHeight: 662, idealHeight: 726
     )
     .onAppear { model.refresh() }
   }
@@ -440,7 +484,7 @@ class Delegate: NSObject, NSApplicationDelegate {
   func applicationDidFinishLaunching(_ n: Notification) {
     NSApp.setActivationPolicy(.regular)
     let w = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 955, height: 711),
+      contentRect: NSRect(x: 0, y: 0, width: 970, height: 732),
       styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false
     )
     w.isReleasedWhenClosed = false
@@ -451,8 +495,8 @@ class Delegate: NSObject, NSApplicationDelegate {
       TaskPanel(studio: studio)
     }
     w.contentView = NSHostingView(rootView: main)
-    w.setContentSize(NSSize(width: 955, height: 711))
-    w.contentMinSize = NSSize(width: 882, height: 663)
+    w.setContentSize(NSSize(width: 970, height: 732))
+    w.contentMinSize = NSSize(width: 890, height: 670)
     w.center()
     w.makeKeyAndOrderFront(nil)
     window = w

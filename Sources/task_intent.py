@@ -57,6 +57,24 @@ def intent(text, pending=False):
     z = re.sub(r"[\s,，、。！!?？：:]+", "", s)
     if not z:
         return None
+    if z in (
+        "清除任务编号",
+        "忘记任务编号",
+        "忘记上次任务",
+        "清空任务编号",
+        "忘记上次的编号",
+    ):
+        return Intent("forget")
+    if re.search(
+        r"^(?:别说了|先停一下|停一下|等一下|不用继续说了|打住|停一停|换一个)(?:[ ,，。]*)(?:第|说|查|看|我要|帮我)",
+        s,
+    ):
+        s = re.sub(
+            r"^(?:别说了|先停一下|停一下|等一下|不用继续说了|打住|停一停|换一个)[ ,，。]*",
+            "",
+            s,
+        )
+        z = re.sub(r"[ ,，。]", "", s)
     if re.fullmatch(
         r"(?:请|查|看|说|查下|说说|看下)?(?:第"
         + NUM
@@ -67,9 +85,9 @@ def intent(text, pending=False):
     ):
         return Intent("status", number=number(z))
     if re.search(
-        "(?:各个|哪些任务|几个任务|所有任务|都在|分别|全部任务|所有的任务|这些任务|它们|分别).*(?:进展|进度|做什么|怎么样|干什么|到哪)",
+        "(?:各个|哪些任务|几个任务|所有任务|都在|分别|全部任务|所有的任务|这些任务|它们).*(?:进展|进度|做什么|怎么样|干什么|到哪)",
         z,
-    ):
+    ) and re.search("任务|进展|进度|执行|在跑|[Cc]odex", z):
         return Intent("summary")
     if z in (
         "取消",
@@ -92,7 +110,10 @@ def intent(text, pending=False):
         return Intent("confirm") if pending else None
     if pending and z in ("是", "好的", "对", "好"):
         return Intent("confirm")
-    if re.match(r"^(?:不要|别|不想|不用|取消|禁止|如何|怎么|能否|是不是|什么叫|什么是|为什么)", s):
+    if re.match(
+        r"^(?:不要|别|不想|不用|取消|禁止|如何|怎么|能否|是不是|什么叫|什么是|为什么)",
+        s,
+    ):
         return None
     lead = r"^(?:(?:请|另外|再|开始|单独|单独再|另外再|在|用|让|交给|让你|帮我|需要你|给我|一个|[Cc]odex|[Cc]ode ?[Xx]|[Cc]ode|代码助手)[\s，,、]*)*"
     new = re.match(
@@ -121,7 +142,8 @@ def intent(text, pending=False):
     if append:
         prefix = s[: append.start()]
         if re.search(
-            r"(?:不要|不用|怎么|如何|不需要|不能|不想|不准|别|撤回|举例|为什么|能否)", prefix
+            r"(?:不要|不用|怎么|如何|不需要|不能|不想|不准|别|撤回|举例|为什么|能否)",
+            prefix,
         ):
             return None
         addressed = bool(
@@ -139,12 +161,25 @@ def intent(text, pending=False):
             if body and re.match(r"^(?:给|到|至|向)(?:第.+?个)?任务", body):
                 return Intent("append", "", -1)
             return Intent("append", body, number(prefix))
+    # A remembered task must not swallow an unrelated "刚才那个数字" or a maths result.
+    if (
+        not re.search("任务|会话|进度|进展|在跑|执行|[Cc]odex", z)
+        and re.search("刚才那个|还要多久|结果|跑完|卡住|做到哪|做完", z)
+        and not re.fullmatch(
+            r"(?:那|说说|查下|看看|第"
+            + NUM
+            + r"个|刚才那个|它|这个|上一个|现在|的)*(?:还要多久|结果|跑完|卡住|做到哪|做完|刚才那个)(?:怎么样|如何|呢|没有|了吗|了|到哪一步|出来了|出来了吗|是什么|吗)?",
+            z,
+        )
+    ):
+        return None
     if re.search(
         "(?:运行|执行|在跑|进行|任务|进展|进度|结果|做完|做到哪|刚才那个|还要多久|跑完|卡住|做得怎么样|[Cc]odex)",
         s,
     ):
         if re.search(
-            "最近.*任务|历史任务|上次.*任务|刚才.*建的任务|已完成.*任务|结束了.*任务|任务历史", z
+            "最近.*任务|历史任务|上次.*任务|刚才.*建的任务|已完成.*任务|结束了.*任务|任务历史",
+            z,
         ) and not re.search("怎么样|进展|进度|如何|做完|排队", z):
             return Intent("recent")
         if re.search(
@@ -166,4 +201,44 @@ def intent(text, pending=False):
             return Intent("list")
     if re.search("^(?:查|看|列).*(?:有哪些|有几个).*(?:运行|执行)", z):
         return Intent("list")
+    return None
+
+
+def task_followup(text, has_reference):
+    """Disambiguate a short Chinese follow-up. This function can only produce read intents."""
+    if not has_reference:
+        return None
+    s = norm(text)
+    z = re.sub(r"[\s,，、。！!?？：:]+", "", s)
+    if not z or len(z) > 42:
+        return None
+    if re.search(
+        r"创建|新建|追加|确认|取消|删除|改成|修改|发给|不要|别看|不查|别查|不需要|跳过",
+        z,
+    ):
+        return None
+    z = re.sub(
+        r"(?:进站|近战|进账|进帐|紧张|竞展|近展|进占)(?=怎么|咋样|如何|怎样|到了|呢|$)",
+        "进展",
+        z,
+    )
+    n = number(z)
+    # Bare references ("那第二个呢") are unambiguous only with a recently read list.
+    if n and (
+        re.search(r"进[展度]|任务|会话", z)
+        or re.fullmatch(
+            r"(?:那|再|刚才|上次|说说|看看|查下|问|说|这|现在)*(?:第"
+            + NUM
+            + r"(?:个|条|项|号)?|"
+            + NUM
+            + r"号)(?:的|现在|之前|目前|情况|进展)*(?:怎么样|如何|怎样|情况|到哪|做完|跑完|结果|状态|呢|完成了|在干嘛|在做什么)(?:了|吗|呢|呀|啊)?",
+            z,
+        )
+    ):
+        return Intent("status", number=n)
+    if re.fullmatch(
+        r"(?:那|这个|它|刚才|目前|现在|上次|说说|讲讲|再说下|看看|查下|查一下|看一下|那个|这几个|刚才那个)*(?:进度|进展|做到哪|到哪|情况|完成了|状态|做得|做的)(?:怎么|怎|样|如何|了|怎样|呢|啊|呀|吗|到哪|多少|的|一|步)*",
+        z,
+    ):
+        return Intent("status")
     return None

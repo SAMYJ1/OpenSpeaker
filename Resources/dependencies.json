@@ -1,8 +1,13 @@
 {
-  "native": {
-    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts.tar.bz2",
-    "sha256": "3cc8adbcccd438e6246c830ad27dff1bae7606fe83353a0af513b4c920dda824",
-    "bytes": 30081908
+  "native-tts": {
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-arm64-shared.tar.bz2",
+    "sha256": "c90764fa60b1a9df34e67e2770a41d1f55e7e412c0f8a38cf43415b5ab8e028e",
+    "bytes": 32212661
+  },
+  "tts": {
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-melo-tts-zh_en.tar.bz2",
+    "sha256": "826530766943389dad1512371db97997f51676922039268178105d79b5db8217",
+    "bytes": 167218472
   },
   "kws": {
     "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2",

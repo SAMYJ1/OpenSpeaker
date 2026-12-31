@@ -12,3 +12,6 @@ pylibsrtp==1.2.0
 pyopenssl==26.5.1
 pypinyin==0.56.0
 typing-extensions==4.16.0
+
+numpy==2.6.0
+pywebrtc-audio==0.2.0

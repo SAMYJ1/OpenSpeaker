@@ -52,6 +52,7 @@ class Engine:
         seconds=45,
         cue=True,
         live_class=Live,
+        duplex=None,
     ):
         self.io = terminal
         self.det = detector
@@ -76,6 +77,8 @@ class Engine:
         self.now = time.monotonic
         self.fault = None
         self.cue_after = 0.0
+        self.duplex = duplex
+        self.barge_count = 0
 
     def state_change(self, name):
         if self.state != name:
@@ -91,8 +94,26 @@ class Engine:
         if name == "failed":
             self.fault = BridgeError(value)
             return
+        if name == "speaker":
+            self.emit("speaker", value)
+            return
+        if name == "task_takeover":
+            self.io.flush()
+            if self.duplex:
+                self.duplex.stop_playback()
+            self.playing = False
+            self.out_speech = False
+            self.buffer.clear()
+            self.prev_voice = False
+            self.state_change("waiting")
+            return
         if name in ("user", "assistant"):
             self.emit(name, value)
+            return
+        if name == "resumed":
+            self.utterance = 0
+            self.window.last = self.now()
+            self.state_change("listening")
             return
         if name == "connecting_voice":
             self.state_change("connecting")
@@ -123,10 +144,15 @@ class Engine:
             if not self.out_speech:
                 self.buffer.clear()
                 self.prev_voice = False
+                if self.duplex:
+                    self.duplex.begin()
+                    self.det.reset()
                 self.state_change("speaking")
             self.out_speech = True
             self.recent_audio = now
         if self.out_speech and now - self.recent_audio < 0.28:
+            if self.duplex:
+                self.duplex.render(pcm, self.io.pending())
             self.io.write(pcm)
             self.playing = True
         if self.out_speech:
@@ -158,12 +184,48 @@ class Engine:
         self.state_change("connecting")
         self.connecting = asyncio.create_task(self.connect(self.live))
 
+    def during_reply(self, pcm, now):
+        # The old playback is cancelled, never a running task. Keep the words
+        # leading up to VAD's decision, so short follow-ups retain their onset.
+        clean = self.duplex.process(pcm)
+        flags = self.det.push(clean)
+        prior = self.duplex.consider(clean, flags & VOICE, flags & (END | NATIVE | WAKE))
+        if not prior:
+            return
+        self.io.flush()
+        self.duplex.stop_playback()
+        self.live.interrupt()
+        self.barge_count += 1
+        self.emit("barge", self.barge_count)
+        self.playing = False
+        self.out_speech = False
+        self.ignore_until = 0
+        self.buffer.clear()
+        if flags & (END | NATIVE):
+            self.ended = True
+            return
+        self.prev_voice = True
+        self.window.replied(now)
+        self.utterance = 1
+        self.state_change("listening")
+        for frame in prior:
+            self.live.mic.push(frame)
+
     def frame(self, pcm):
         if len(pcm) != 640:
             raise BridgeError("音频帧不完整。")
         now = self.now()
-        if self.ended or now < self.ignore_until or self.out_speech:
+        if self.ended:
             return
+        if self.out_speech:
+            if self.duplex and self.live and self.live.active:
+                self.during_reply(pcm, now)
+            return
+        if now < self.ignore_until:
+            return
+        if self.duplex and self.duplex.tail:
+            pcm = self.duplex.residual(pcm)
+
         flags = self.det.push(pcm)
         if flags & NATIVE:
             if self.live:
@@ -206,6 +268,8 @@ class Engine:
         self.prev_voice = False
         self.out_speech = False
         self.io.flush()
+        if self.duplex:
+            self.duplex.reset()
         self.playing = False
         self.det.reset()
         if self.connecting:
@@ -252,6 +316,8 @@ class Engine:
                 return
             if now - self.recent_audio > 0.85 and self.io.pending() <= 0.002:
                 self.out_speech = False
+                if self.duplex:
+                    self.duplex.stop_playback()
                 self.io.flush()
                 self.playing = False
                 self.det.reset()
@@ -270,8 +336,12 @@ class Engine:
         if hasattr(self.live, "flush_sentence"):
             self.live.flush_sentence()
             if self.live.busy or self.live.remote_wait:
-                if self.live.remote_wait and now - self.live.remote_since > 45:
-                    raise BridgeError("问答未返回音频，请重新唤醒。")
+                if self.live.remote_wait:
+                    age = now - self.live.remote_since
+                    if getattr(self.live, "task_audio", False) and age > 14:
+                        raise BridgeError("GPT-Live 未返回任务语音。请核对窗口里的回执，未重复提交。")
+                    if age > 45:
+                        raise BridgeError("问答未返回音频，请重新唤醒。")
                 if self.state != "connecting":
                     self.state_change("waiting")
                 return
@@ -288,5 +358,6 @@ class Engine:
 
 def send(k, v):
     print(
-        json.dumps({"event": k, "value": v}, ensure_ascii=False, separators=(",", ":")), flush=True
+        json.dumps({"event": k, "value": v}, ensure_ascii=False, separators=(",", ":")),
+        flush=True,
     )

@@ -45,6 +45,11 @@ struct TaskPanel: View {
         Spacer()
         if studio.updating { ProgressView().controlSize(.small) }
         Button {
+          studio.action("forget")
+        } label: {
+          Image(systemName: "list.number").accessibilityLabel("清除上次任务编号")
+        }.help("只清除本机记住的编号和指代，不会删除任务").disabled(studio.updating || studio.proposal != nil)
+        Button {
           studio.reload()
         } label: {
           Label("刷新", systemImage: "arrow.clockwise")

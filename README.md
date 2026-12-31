@@ -4,14 +4,14 @@ A macOS voice bridge for smart speakers. Local wake words, a USB audio adapter, 
 
 让现有音箱成为语音问答入口。第一版支持在 Apple 芯片 Mac 上，通过 USB 连接 Xiaomi 智能音箱 Pro（OH2P）。音箱保留原厂系统，唤醒词检测运行在 Mac。项目独立开发，与小米、OpenAI 及其他音箱厂商无隶属关系。
 
-**0.2.0 · 任务与对话**　用语音列出本机正在执行的 Codex 任务，听取最近进展，创建独立任务或追加要求。普通问答沿用 ChatGPT 登录的 Codex 实时语音。任务口令先在本地识别。首个适配器为 OH2P 原厂 USB 音频，其他音箱仍需适配。
+**0.3.0 · 语音选择与连续对话**　用语音列出本机正在执行的 Codex 任务，听取最近进展，创建独立任务或追加要求。任务口令先在本地识别。选择 GPT-Live 或本机 MeloTTS 后，问答和任务都使用同一种声音，支持中途插话。首个适配器为 OH2P 原厂 USB 音频，其他音箱仍需适配。
 
 ## 先试这几句话
 
 1. 给音箱正常供电，用 USB-C 数据线接入 Mac。系统声音设置里要同时有音箱的输入和输出。
 2. 打开 OpenSpeaker。右侧「刷新」只读查看当前账号在这台 Mac 上的任务，无需开麦。
-3. 勾选「识别任务口令」，选择「连续对话」，点击「开始监听」并允许麦克风。身边有人时可关闭「读出进展摘要」，音箱仍会读出任务短标题和状态。
-4. 看到「等待唤醒」后说「小白小白」或「你好小白」。听到提示后提问。等播报结束、窗口显示「请说话」再追问。
+3. 在「回答声音」中选择 Codex 或本机语音。勾选「识别任务口令」，选择「连续对话」，点击「开始监听」并允许麦克风。身边有人时可关闭「读出进展摘要」，音箱仍会读出任务短标题和状态。
+4. 看到「等待唤醒」后说「小白小白」或「你好小白」。听到提示后提问。勾选「允许插话」时可在回答过程中直接说出下一个问题。
 
 | 说法 | 行为 |
 | --- | --- |
@@ -24,7 +24,7 @@ A macOS voice bridge for smart speakers. Local wake words, a USB audio adapter, 
 | 「取消」 | 撤销尚未确认的请求。已运行的工作不受影响。 |
 | 「结束对话」 | 结束本次收音窗口，回到本地唤醒。关闭麦克风也不取消已提交的任务。 |
 
-先只说「新建任务」或「给第一个任务追加要求」也可以，助手会再问一句内容。语音复述会截短，完整草稿请在面板核对。序号与最近一次引用的有效期是 150 秒，提交确认有效期是 55 秒，语音窗口结束也会撤销尚未确认的语音草稿。出现待确认提示时，请明确说「确认创建」或「确认追加」。不自动重试状态不明的提交。
+先只说「新建任务」或「给第一个任务追加要求」也可以，助手会再问一句内容。语音复述会截短，完整草稿请在面板核对。前一次播报的序号保留到你重新要求列举任务或清除编号。提交确认有效期是 55 秒，语音窗口结束会撤销尚未确认的语音草稿。出现待确认提示时，请明确说「确认创建」或「确认追加」。不自动重试状态不明的提交。
 
 ### 能做什么，不能做什么
 
@@ -41,14 +41,38 @@ A macOS voice bridge for smart speakers. Local wake words, a USB audio adapter, 
 | 每句唤醒 | 一次播报后关闭该会话，下次重新喊名字。不同会话不保证共享上文。 |
 | 自动判断 | 单喊名字进入连续对话。如果名字后很快检测到指令，按单次问答处理。判定依赖人声检测和停顿，属于实验功能。 |
 | 自定义称呼 | 停止监听后输入 1–4 个词，以顿号或逗号隔开。每个词支持 2–10 个汉字，或发音词典覆盖的英文单词。多音字、近音词及短词需试听。 |
-| 监听时长 | 2、15 或 60 分钟。单次语音会话上限 3 分钟，一次监听累计语音会话达到约 5 分钟会停止。 |
+| 监听时长 | 2、15 或 60 分钟。单次语音会话上限 3 分钟，一次监听中 GPT-Live 连接累计约 5 分钟后停止。 |
+
+## 对话之间的连续性
+
+- 先说「列出任务」，结束语音、重新唤醒后，可直接问「第一个进展怎么样」。正在进行的工作按新状态回答，已完成则报告结果。若原任务已经不可见，保留原编号，不把它重新分配给别的任务。
+- 任务编号与最近指向按 ChatGPT 账号隔离，保存在应用支持目录的 `OpenSpeaker/TaskIndex` 下。索引只存线程与轮次标识和顺序，不存音频、任务正文、标题或摘要。账号身份不可核实时仅在进程内保留。说「清除任务编号」，或点击任务面板上方的编号按钮即可忘记指向。这不会删除实际任务。
+- 普通问答使用临时语音会话。结束问答后不持久保存闲聊上下文。保留的是用于定位任务的引用，不能拿上个会话的口头确认批准下个会话的新操作。
+- 「允许插话」开启时使用本机 WebRTC 回声消除和人声检测。插话停止当前播放，不取消实际任务。播放时听到的确认指令需重新确认。音箱音量、麦克风位置、背景声和房间混响都可能影响检测。首次试用建议以正常语速连续说一整句。
+
+## 回答声音
+
+停止监听后可以切换，应用会记住选择。语音不可用时会提示，不自动换声音，也没有系统朗读回退。
+
+| 选择 | 普通问题 | 任务查询及确认 |
+| --- | --- | --- |
+| Codex · GPT-Live（默认） | 将唤醒后的问题语音送入临时实时会话，通过 WebRTC 播放模型语音。 | 由本机核对任务。将过滤后的短播报作为朗读请求送入同一个语音会话，包括短标题、可选进展摘要、确认前的要求预览及结果提示。 |
+| 本机 · MeloTTS | 本机转写问题，只发送问题文字给临时 Codex 线程。回答由 Mac 上的中英文模型合成。 | 查询和播报在本机完成。仅在确认创建或追加后，才将相应要求提交给实际任务。 |
+
+普通问答在两种模式下均需要 ChatGPT 订阅和网络。本机模式只把语音识别和合成放在本机。任务识别开启时，程序先等本地断句再分流，长句的首答可能较慢。关闭「识别任务口令」后，GPT-Live 使用直接语音问答，不能管理任务。
+
+可以试着说「记住二十七」，接着问「现在有哪些任务在跑」，再插话「第一个进展怎么样」，最后追问「刚才那个数字是多少」。同一次唤醒中，插话和查任务都保留原问答会话。结束语音后重新唤醒，仍可查上次编号指向的任务。
+
+[桌面语音说明](https://learn.chatgpt.com/docs/features/voice)介绍了 GPT-Live。应用通过 ChatGPT 登录的 Codex App Server 请求 V3 实时语音，指定 `gpt-live-1.1-codex`，与[已测试客户端的默认值](https://github.com/openai/codex/blob/rust-v0.180.0-alpha.5.1/codex-rs/core/src/realtime_conversation.rs#L2049-L2057)一致。语音会话独立于正在执行的任务，任务仍由其原模型和客户端处理。GPT-Live 可能改述播报，关键结果和提交回执以窗口、原任务为准。
+
+本地转写漏识别、普通问答已经收到音频时，允许根据返回的**最终用户转写**修正查询。此处只允许读任务，模型回答和部分转写不能发起操作。程序会过滤界面事件、代码块、常见文件路径及工具标记。任务内容涉及隐私时，请选择本机模式并关闭摘要播报。
 
 ## 环境与构建
 
-- Apple Silicon，macOS 14 或更高版本。已在 macOS 27 上检查。任务模式另外使用 macOS 的普通话 Tingting 声音。需 Swift 编译器、Clang、macOS SDK、Python 3 及 [uv](https://docs.astral.sh/uv/)。
+- Apple Silicon，macOS 14 或更高版本。已在 macOS 27 上检查。需 Swift 编译器、Clang、macOS SDK、Python 3 及 [uv](https://docs.astral.sh/uv/)。
 - 安装 ChatGPT 桌面应用。使用随附 Codex CLI 的 ChatGPT 登录，且账号和工作区有可用订阅额度。当前从 `/Applications/ChatGPT.app` 定位内置 CLI。该接口是实验性的，客户端更新可能影响兼容性。
 - 首次构建需联网获取 Python、运行库和本地关键词模型。模型与原生库按 [依赖清单](Resources/dependencies.json) 进行 SHA-256 校验。合成语音回归测试还需要 FFmpeg。
-- 推荐预留 2 GiB 开发空间。发行应用随附本地模型和 Python 运行时，运行时不要求单独安装 Python 或 uv。
+- 推荐预留 3 GiB 开发空间。发行应用随附本地模型和 Python 运行时，运行时不要求单独安装 Python 或 uv。
 
 ~~~sh
 git clone https://github.com/SAMYJ1/OpenSpeaker.git
@@ -66,28 +90,30 @@ open dist/OpenSpeaker.app
 ./test.sh --speech
 ~~~
 
-以上使用本地合成样本检查唤醒、原生小爱让路、停止口令及 8 条任务语句。打包的 SenseVoice 负责本地命令识别，也可独立复核订阅语音测试返回的音频。离线测试不打开麦克风，也不向 Codex 提交任务。
+以上使用本地合成样本检查唤醒、原生小爱让路、停止口令、8 条任务语句和 21 组回声及插话条件。打包的 SenseVoice 负责本地命令识别，也可独立复核订阅语音测试返回的音频。离线测试不打开麦克风，也不向 Codex 提交任务。
 
-只有在同意消耗 ChatGPT 订阅额度后才运行以下命令。该测试使用合成语音进行两轮问答，并本地识别返回的音频，不开麦克风。
+只有在同意消耗 ChatGPT 订阅额度后才运行以下命令。它们用合成输入测试订阅问答，本地识别返回的音频，不开麦克风。后两项使用虚构任务，检查四轮对话中途打断播报、查询首项、回到原问题。系统合成声音只用于生成测试输入，不在应用回答链路中。
 
 ~~~sh
-./test.sh --subscription
+./test.sh --subscription          # 两轮直接语音
+./test.sh --conversation          # GPT-Live 混合对话
+./test.sh --local-conversation    # 本机 MeloTTS 混合对话
 ~~~
 
 ## 数据流和费用
 
 ~~~text
-USB 音箱 ⇄ Core Audio ⇄ 本地关键词与人声检测
-                        ├─ 任务口令 → 本地识别 → 核对与确认 → 独立 Codex 任务服务
-                        │                                    ↓
-                        │                      macOS 本地合成短答
-                        └─ 普通对话 → ChatGPT 登录的 Codex 实时语音
+USB 音箱 ⇄ Core Audio ⇄ 本地关键词、人声检测与回声消除
+                        ├─ 任务口令 → 本机查询或确认后提交 → 过滤后的短答
+                        └─ 普通问答 → GPT-Live 语音 或 Codex 文字
+                                      ↓
+                       所选声音统一输出到 USB 音箱
 ~~~
 
-- 订阅校验通过后才能开始监听。未唤醒时不创建实时通话。任务管理模式下，唤醒后先由本地语音模型识别整句。任务查询在本机处理，确认创建和追加后向 Codex 提交文字。普通问答会向 ChatGPT 传送唤醒后的语音。本地识别存在误判，切勿口述密码或机密内容。
-- 麦克风录音不主动写入文件。任务播报用系统语音在私有临时目录生成短音频，读取后清理。清空窗口只清除当前显示的字幕。新任务、追加内容及结果仍可能保存在 Codex 历史中。
+- 订阅校验通过后才能开始监听。未唤醒时不创建实时通话。任务管理模式下，唤醒后先由本地语音模型识别整句。本地识别和脱敏都可能出错，切勿口述密码或机密内容。
+- 程序不主动将麦克风录音写入文件。MeloTTS 在内存中生成语音。清空窗口只清除当前显示的字幕。新任务、追加内容及结果仍可能保存在 Codex 历史中。
 - 只使用 ChatGPT 登录，不读取 API Key。额度不可核验、已遇限或可见额度窗口使用率达到 95% 时保护性停止相关操作。订阅语音与任务会使用账号额度，详见 [Codex 用量说明](https://learn.chatgpt.com/docs/pricing)。此保护不能代替账户端消费设置。
-- 目前按轮次收放音，回答时暂停上行。需要立即停止时请点「结束对话」或「关闭麦克风」。原厂实体禁麦键能否阻断 USB 输入需单独验证。拔线不会切换到 Mac 内置麦克风。
+- 关闭「允许插话」后按轮次收放音。需要立即停止时请点「结束对话」或「关闭麦克风」。原厂实体禁麦键能否阻断 USB 输入需单独验证。拔线不会切换到 Mac 内置麦克风。
 
 ## 模块和扩展
 
@@ -96,10 +122,13 @@ USB 音箱 ⇄ Core Audio ⇄ 本地关键词与人声检测
 | [Studio.swift](Sources/Studio.swift) | 原生界面、权限、时长和子进程生命周期 |
 | [terminal.py](Sources/terminal.py) · [XiaoAIUSB.m](Sources/XiaoAIUSB.m) | 可替换终端接口和首个 USB 设备适配器 |
 | [Voice.c](Sources/Voice.c) · [wakeword.py](Sources/wakeword.py) | 本地关键词、人声检测与中英文发音词表 |
+| [朗读清理](Sources/narration.py) · [任务索引](Sources/references.py) | 筛选可播报消息，跨会话找回上一次任务编号 |
+| [通话回声](Sources/echo.py) | 分析正在播放的音频和麦克风信号，识别用户插话 |
 | [任务管理](Sources/tasks.py) · [活动判断](Sources/activity.py) | 列表、状态核验、单次确认、同轮追加及跨进程排队 |
 | [语音路由](Sources/router.py) · [指令识别](Sources/task_intent.py) | 本地中文识别、任务口令和短答播报 |
 | [任务面板](Sources/TaskPanel.swift) · [后台进程](Sources/hub.py) | 任务运行与监听开关分离 |
 | [bridge.py](Sources/bridge.py) | 会话状态、待机、追问计时、音频门控 |
+| [本地合成](Sources/local_voice.py) · [订阅文字问答](Sources/text_chat.py) | 选择 MeloTTS 时的本机输出和连续问答 |
 | [session.py](Sources/session.py) | 订阅校验、临时线程、WebRTC 语音 |
 | [Tests](Tests) | 离线测试和需显式启用的在线合成对话测试 |
 
@@ -107,6 +136,6 @@ USB 音箱 ⇄ Core Audio ⇄ 本地关键词与人声检测
 
 ## 依赖和报告问题
 
-音频推理使用 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)、[Silero VAD](https://github.com/snakers4/silero-vad)、[SenseVoice](https://github.com/FunAudioLLM/SenseVoice) 和 [ONNX Runtime](https://github.com/microsoft/onnxruntime)。语音传输使用 [aiortc](https://github.com/aiortc/aiortc) 与 [PyAV](https://github.com/PyAV-Org/PyAV)。中文发音使用 [pypinyin](https://github.com/mozillazg/python-pinyin)。运行时依赖版本见 [requirements.txt](Resources/requirements.txt)。第三方依赖及模型适用各自使用条款，仓库不包含厂商固件、音频录音或预编译模型。
+音频推理使用 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)、[Silero VAD](https://github.com/snakers4/silero-vad)、[SenseVoice](https://github.com/FunAudioLLM/SenseVoice) 和 [ONNX Runtime](https://github.com/microsoft/onnxruntime)。本机语音使用 [MeloTTS](https://github.com/myshell-ai/MeloTTS) 的 [sherpa-onnx 双语模型](https://k2-fsa.github.io/sherpa/onnx/tts/pretrained_models/vits.html)。模型许可随本地构建的应用分发。英文词表覆盖和多音字发音有限。回声消除使用 [pywebrtc-audio](https://pypi.org/project/pywebrtc-audio/)。语音传输使用 [aiortc](https://github.com/aiortc/aiortc) 与 [PyAV](https://github.com/PyAV-Org/PyAV)。中文发音使用 [pypinyin](https://github.com/mozillazg/python-pinyin)。运行时依赖版本见 [requirements.txt](Resources/requirements.txt)。第三方依赖及模型适用各自使用条款，仓库不包含厂商固件、音频录音或预编译模型。
 
 反馈时提供系统版本、客户端版本、音箱型号和错误现象即可。请勿上传账号文件、密钥、设备序列号、私人语音或未脱敏的诊断日志。

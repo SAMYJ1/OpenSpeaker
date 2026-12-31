@@ -172,3 +172,44 @@ int mb_decode(const char *dir, const int16_t *pcm, int n, char *out, int limit) 
     mb_recognizer_free(r);
     return result;
 }
+
+// Optional local narration. This model is instantiated only in the MeloTTS mode.
+const SherpaOnnxOfflineTts *mb_speaker_new(const char *dir) {
+    if (!dir || !*dir || strlen(dir) > 3600)
+        return NULL;
+    char model[4096], lexicon[4096], tokens[4096], rules[12288];
+    snprintf(model, sizeof model, "%s/model.onnx", dir);
+    snprintf(lexicon, sizeof lexicon, "%s/lexicon.txt", dir);
+    snprintf(tokens, sizeof tokens, "%s/tokens.txt", dir);
+    snprintf(rules, sizeof rules, "%s/date.fst,%s/number.fst,%s/new_heteronym.fst", dir, dir, dir);
+    SherpaOnnxOfflineTtsConfig c = {0};
+    c.model.vits.model = model;
+    c.model.vits.lexicon = lexicon;
+    c.model.vits.tokens = tokens;
+    c.model.vits.noise_scale = 0.5f;
+    c.model.vits.noise_scale_w = 0.6f;
+    c.model.vits.length_scale = 1.f;
+    c.model.num_threads = 3;
+    c.model.provider = "cpu";
+    c.max_num_sentences = 1;
+    c.silence_scale = 0.4f;
+    c.rule_fsts = rules;
+    return SherpaOnnxCreateOfflineTts(&c);
+}
+void mb_speaker_free(const SherpaOnnxOfflineTts *tts) {
+    if (tts)
+        SherpaOnnxDestroyOfflineTts(tts);
+}
+
+const SherpaOnnxGeneratedAudio *mb_speak(const SherpaOnnxOfflineTts *tts, const char *text) {
+    if (!tts || !text || !*text || strlen(text) > 1024)
+        return NULL;
+    SherpaOnnxGenerationConfig c = {0};
+    c.speed = 1.18f;
+    c.silence_scale = 0.45f;
+    return SherpaOnnxOfflineTtsGenerateWithConfig(tts, text, &c, NULL, NULL);
+}
+void mb_speech_free(const SherpaOnnxGeneratedAudio *chunk) {
+    if (chunk)
+        SherpaOnnxDestroyOfflineTtsGeneratedAudio(chunk);
+}

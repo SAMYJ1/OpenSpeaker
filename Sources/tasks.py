@@ -10,7 +10,9 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from activity import Observation, observed, relative, safe, writers
+from activity import Observation, observed, relative, writers
+from narration import brief, narration, safe
+from references import References
 from session import BridgeError, Codex
 from task_intent import Intent, intent
 
@@ -44,7 +46,7 @@ def title_of(t):
     candidate = re.sub(r"^OpenSpeaker\s*[·•-]\s*", "", candidate, flags=re.IGNORECASE)
     if not candidate or candidate.startswith(("AGENTS", "<", "##", "[system")):
         candidate = Path(t.get("cwd") or "").name or "未命名任务"
-    return safe(candidate, 36) or "未命名任务"
+    return narration(candidate, 36, short=True) or "未命名任务"
 
 
 def state_of(t):
@@ -134,7 +136,7 @@ class Pending:
 
 
 class Tasks:
-    def __init__(self, cwd, emit, client=None):
+    def __init__(self, cwd, emit, client=None, reference_dir=None):
         self.root = Path(cwd)
         self.client = client or TaskClient(self.root)
         self.emit = emit
@@ -144,8 +146,8 @@ class Tasks:
         self.snapshot: list[Task] = []
         self.ordered: list[tuple[str, str]] = []
         self.last_focus: tuple[str, str] | None = None
-        self.focus_until = 0.0
-        self.list_until = 0.0
+        self.refs = None
+        self.reference_dir = reference_dir
         self.lock = asyncio.Lock()
         self.degraded = False
         self.seen = {}
@@ -174,13 +176,20 @@ class Tasks:
             self.client = TaskClient(self.root)
             raise
         self.ready = True
+        self.restore(getattr(self.client, "account_scope", None))
         self.emit("account", self.client.plan)
+
+    def restore(self, scope):
+        if self.reference_dir:
+            self.refs = References(self.reference_dir, scope) if scope else None
+            self.ordered, self.last_focus = self.refs.load() if self.refs else ([], None)
 
     def event(self, m, p):
         tid = p.get("threadId")
         if m in ("lost", "account/updated") and (
             m == "lost" or p.get("authMode") not in ("chatgpt", None)
         ):
+            self.refs = None
             self.forget()
             self.snapshot = []
             self.seen.clear()
@@ -198,14 +207,15 @@ class Tasks:
             if plans:
                 finished = sum(step.get("status") == "completed" for step in plans)
                 cur = next(
-                    (i.get("step", "") for i in plans if i.get("status") == "inProgress"), ""
+                    (i.get("step", "") for i in plans if i.get("status") == "inProgress"),
+                    "",
                 )
                 r.note = safe(f"计划已完成 {finished} 项，共 {len(plans)} 项。" + cur, 96)
         elif m == "item/completed":
             item = p.get("item", {})
             if item.get("type") != "agentMessage":
                 return
-            r.note = safe(item.get("text"), 112)
+            r.note = narration(item.get("text"), 112) or r.note
         elif m == "turn/completed":
             turn = p.get("turn", {})
             if r.turn and r.turn != turn.get("id"):
@@ -275,7 +285,7 @@ class Tasks:
         )
         r = self.owned[tid]
         if msg:
-            r.note = safe(msg, 112)
+            r.note = narration(msg, 112) or r.note
         r.state = state
         if x.get("id"):
             r.turn = x["id"]
@@ -363,14 +373,13 @@ class Tasks:
         return self.snapshot
 
     def publish(self):
-        pin = (
-            {t: i + 1 for i, (t, _) in enumerate(self.ordered)}
-            if time.monotonic() < self.list_until
-            else {}
-        )
+        pin = {t: i + 1 for i, (t, _) in enumerate(self.ordered)}
         for t in self.snapshot:
             t.position = pin.get(t.id, 0)
-        self.emit("tasks", {"cards": [t.card() for t in self.snapshot], "partial": self.degraded})
+        self.emit(
+            "tasks",
+            {"cards": [t.card() for t in self.snapshot], "partial": self.degraded},
+        )
 
     def cancel(self):
         self.pending = None
@@ -411,16 +420,23 @@ class Tasks:
         self.cancel()
         self.ordered = []
         self.last_focus = None
-        self.focus_until = self.list_until = 0.0
+        self.draft = None
+        self.persist()
+
+    def persist(self):
+        if self.refs:
+            try:
+                self.refs.save(self.ordered, self.last_focus)
+            except (OSError, ValueError):
+                self.emit("taskError", "任务编号仅在本次运行有效，未能保存到 Mac。")
 
     async def describe(self, recent=False, summary=False):
         rows = await self.refresh()
         active = [t for t in rows if t.running]
         tasks = rows[:8] if recent else active
         self.ordered = [(t.id, t.turn) for t in tasks]
-        self.list_until = time.monotonic() + 150
         self.last_focus = None
-        self.focus_until = 0
+        self.persist()
         self.publish()
         prefix = "本机部分状态无法核实。" if self.degraded else ""
         if not tasks:
@@ -434,10 +450,10 @@ class Tasks:
                 + ("，" + STATES[r.state] if recent or r.state != "active" else "")
             )
             if summary:
-                brief = (
-                    safe(r.note, 25) if self.details and r.note else relative(r.updated) + "有活动"
+                excerpt = (
+                    brief(r.note, 25) if self.details and r.note else relative(r.updated) + "有活动"
                 )
-                parts[-1] += "，" + (brief or "暂时没有进展记录")
+                parts[-1] += "，" + (excerpt or "暂时没有进展记录")
         return prefix + (
             ("最近的任务有" if recent else f"本机有{len(active)}个进行中的任务。")
             + "。".join(parts)
@@ -447,19 +463,32 @@ class Tasks:
 
     def _focus(self, t):
         self.last_focus = (t.id, t.turn)
-        self.focus_until = time.monotonic() + 150
+        self.persist()
 
-    async def target(self, number, explicit=None):
-        now = time.monotonic()
+    async def previous_progress(self):
+        # Follow the existing numbers. A summary must not renumber when a task ends.
+        result = []
+        for i, (tid, _) in enumerate(self.ordered[:3], 1):
+            old = await self.fetch(tid)
+            if old is None:
+                result.append(f"第{i}个已不可见")
+                continue
+            note = brief(old.note, 21) if self.details else ""
+            result.append(
+                f"第{i}个，{STATES.get(old.state, '状态待核实')}" + ("，" + note if note else "")
+            )
+        return "。".join(result) + "。"
+
+    async def target(self, number, explicit=None, reading=False):
         if explicit:
             ref = explicit
         elif number:
-            if number < 1 or now >= self.list_until or number > len(self.ordered):
+            if number < 1 or number > len(self.ordered):
                 return None, "请先说，列出正在运行的任务，再说第几个。"
             ref = self.ordered[number - 1]
-        elif self.last_focus and now < self.focus_until:
+        elif self.last_focus:
             ref = self.last_focus
-        elif self.ordered and now < self.list_until:
+        elif self.ordered:
             if len(self.ordered) != 1:
                 return None, "有多个任务，请说具体编号，例如第一个任务的进度。"
             ref = self.ordered[0]
@@ -471,13 +500,14 @@ class Tasks:
         r = await self.fetch(ref[0])
         if not r:
             return None, "原任务已不可见。请刷新列表。"
-        if ref[1] and r.turn != ref[1]:
-            return None, "这个任务已经换了一轮，请重新查询后再操作。"
+        if ref[1] and r.turn != ref[1] and not reading:
+            return None, "这个任务已经换了一轮，请重新查它的进度后再操作。"
+        if reading and r.turn:
+            self.ordered = [(tid, r.turn if tid == r.id else old) for tid, old in self.ordered]
         self._focus(r)
-        r.position = (
-            next((idx for idx, (task_id, _) in enumerate(self.ordered, 1) if task_id == r.id), 0)
-            if now < self.list_until
-            else 0
+        r.position = next(
+            (idx for idx, (task_id, _) in enumerate(self.ordered, 1) if task_id == r.id),
+            0,
         )
         return r, ""
 
@@ -486,7 +516,7 @@ class Tasks:
         stage = STATES.get(r.state, "无法核实")
         extra = ""
         if r.note and self.details:
-            extra = "最近更新，" + safe(r.note, 50)
+            extra = "最近更新，" + brief(r.note, 50)
         elif r.running:
             extra = "最近有更新，详情请看窗口。"
             if r.updated and time.time() - r.updated > 120:
@@ -501,7 +531,8 @@ class Tasks:
         if len(text) < 2 or len(text) > 600:
             return "请用一句话说清任务要求，长度为二到六百个字。"
         if re.search(
-            r"(?i)sk-[a-z0-9-]{12,}|-----BEGIN|(?:api.?key|password|口令|密钥|密码)\s*[=:：]", text
+            r"(?i)sk-[a-z0-9-]{12,}|-----BEGIN|(?:api.?key|password|口令|密钥|密码)\s*[=:：]",
+            text,
         ):
             return "请勿在语音任务中包含凭证。"
         if target and not target.route:
@@ -518,8 +549,9 @@ class Tasks:
         dest = "独立只读任务" if op == "new" else safe(target.title, 12)
         if op == "queue":
             return "这项由另一个 Codex 窗口执行。请在 Mac 确认排队，当前轮不会立即改变。"
-        return f"准备{action}，{dest}，{safe(text, 38)}。" + (
-            f"请说确认{action}，或取消。" if allow else "请在窗口确认。"
+        return (
+            f"准备{action}，{dest}，{narration(text, 38, short=True) or '请在窗口查看具体内容'}。"
+            + (f"请说确认{action}，或取消。" if allow else "请在窗口确认。")
         )
 
     async def confirm(self, key, channel):
@@ -556,13 +588,22 @@ class Tasks:
             ):
                 raise BridgeError("未能验证任务的只读设置，未提交指令。")
             tid = created["thread"]["id"]
-            title = safe(p.text, 34)
+            title = narration(p.text, 34, short=True) or "独立任务"
             task = Task(
-                tid, title, "unknown", "", updated=time.time(), managed=True, project="OpenSpeaker"
+                tid,
+                title,
+                "unknown",
+                "",
+                updated=time.time(),
+                managed=True,
+                project="OpenSpeaker",
             )
             self.owned[tid] = task
             result = await self.client.rpc(
-                "turn/start", threadId=tid, clientUserMessageId=req, input=text_item(p.text)
+                "turn/start",
+                threadId=tid,
+                clientUserMessageId=req,
+                input=text_item(p.text),
             )
             turn = result["turn"]
             task.turn = turn["id"]
@@ -638,6 +679,10 @@ class Tasks:
             if self.pending and self.pending.scope != channel and action.op in ("new", "append"):
                 return "请先处理窗口里的待确认操作。"
             await self.ensure()
+            if action.op == "forget":
+                self.forget()
+                self.publish()
+                return "已清除上次任务编号。"
             if action.op in ("list", "summary", "recent"):
                 if self.pending and self.pending.scope == channel:
                     self.cancel()
@@ -649,8 +694,16 @@ class Tasks:
                     self.draft = ("new", None, time.monotonic() + 35)
                     return "想新建什么任务？请说具体要求。"
                 return self.propose("new", action.text, scope=channel)
+            if (
+                action.op == "status"
+                and not action.number
+                and not explicit
+                and not self.last_focus
+                and len(self.ordered) > 1
+            ):
+                return await self.previous_progress()
             if action.op in ("append", "status"):
-                r, error = await self.target(action.number, explicit)
+                r, error = await self.target(action.number, explicit, reading=action.op == "status")
                 if error:
                     return error
                 if action.op == "status":

@@ -9,26 +9,27 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from narration import narration
+
 ROOT = Path.home() / ".codex" / "sessions"
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 ROLLOUT = re.compile(r"rollout-[^/]*-(" + UUID + r")\.jsonl$")
-SECRET = re.compile(
-    r"(?i)https?://\S+|\b[\w.+-]+@[\w.-]+|(?:/Users/|/private/|/var/|~/)\S+|\b[0-9a-f]{12,}\b|[A-Za-z0-9_./+-]{26,}|(?:\+?\d[ -]?){9,}|\bsk-\S+|(?:password|api.?key|token|密钥|口令|密码|验证码)\s*[=：:是]?\s*\S+"
-)
-
-
-def safe(text, n=80):
-    s = SECRET.sub("隐去", str(text or ""))
-    s = " ".join(s.replace("`", "").replace("#", "").split())
-    s = re.sub(r"[\x00-\x1f\u202a-\u202e\u2066-\u2069]", "", s)
-    return s[: n - 1] + "…" if len(s) > n else s
 
 
 def writers():
     """Only process-owned rollout files. Do not enumerate unrelated file contents."""
     try:
         p = subprocess.run(
-            ["/usr/sbin/lsof", "-nP", "-a", "-u", str(os.getuid()), "-c", "codex", "-Ffan"],
+            [
+                "/usr/sbin/lsof",
+                "-nP",
+                "-a",
+                "-u",
+                str(os.getuid()),
+                "-c",
+                "codex",
+                "-Ffan",
+            ],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=3,
@@ -136,7 +137,7 @@ def observed(path, tid, writer):
                 ):
                     out.turn = turn
                     out.started = e.get("started_at") or 0
-                    out.note = visible.get(turn) or safe(e.get("last_agent_message"), 96)
+                    out.note = narration(e.get("last_agent_message"), 96) or visible.get(turn, "")
                     if kind in ("task_started", "turn_started"):
                         if writer and turn:
                             out.state = "active"
@@ -155,10 +156,14 @@ def observed(path, tid, writer):
                             for p in item.get("content") or []
                             if isinstance(p, dict)
                         )
-                        if text:
-                            visible[turn] = safe(text, 96)
-                if kind == "agent_message" and turn not in visible:
-                    visible[turn] = safe(e.get("message"), 96)
+                        if spoken := narration(text, 96):
+                            visible[turn] = spoken
+                if (
+                    kind == "agent_message"
+                    and turn not in visible
+                    and (spoken := narration(e.get("message"), 96))
+                ):
+                    visible[turn] = spoken
     except (OSError, ValueError, TypeError, AttributeError):
         return Observation()
     return out

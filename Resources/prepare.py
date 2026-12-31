@@ -14,7 +14,7 @@ manifest = json.loads((base / "dependencies.json").read_text())
 target = Path(sys.argv[1]).resolve()
 cache = Path(sys.argv[2]).resolve()
 cache.mkdir(exist_ok=True, parents=True)
-for name in ("native", "kws", "vad", "sense"):
+for name in ("native-tts", "kws", "vad", "sense", "tts"):
     o = manifest[name]
     p = cache / (name + (".onnx" if name == "vad" else ".tar.bz2"))
     if not p.exists():
@@ -48,7 +48,7 @@ for name in ("native", "kws", "vad", "sense"):
             if not m.isfile():
                 continue
             f = Path(m.name).name
-            if name == "native" and f in (
+            if name == "native-tts" and f in (
                 "libsherpa-onnx-c-api.dylib",
                 "libonnxruntime.dylib",
                 "c-api.h",
@@ -63,6 +63,22 @@ for name in ("native", "kws", "vad", "sense"):
                 dest = target / "kws" / ((f.split("-")[0] + ".onnx") if f.endswith(".onnx") else f)
             elif name == "sense" and f in ("model.int8.onnx", "tokens.txt"):
                 dest = target / "asr" / f
+            elif (
+                name == "tts"
+                and f
+                in (
+                    "model.onnx",
+                    "tokens.txt",
+                    "lexicon.txt",
+                    "number.fst",
+                    "date.fst",
+                    "new_heteronym.fst",
+                    "LICENSE",
+                    "README.md",
+                )
+                and Path(m.name).parent.name == "vits-melo-tts-zh_en"
+            ):
+                dest = target / "tts" / f
             else:
                 continue
             if m.size > 250000000:

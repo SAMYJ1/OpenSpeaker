@@ -11,11 +11,14 @@ import time
 from pathlib import Path
 
 from bridge import Engine, send
+from echo import Duplex
+from local_voice import Melo
 from router import Recognizer, RoutedVoice
 from session import BridgeError, Codex
 from task_intent import Intent
 from tasks import Tasks
 from terminal import XiaoAIUSB
+from text_chat import TextClient
 from wakeword import DEFAULT_NAME, Detector
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
@@ -24,7 +27,7 @@ ASSETS = Path(__file__).resolve().parent.parent / "assets"
 class Hub:
     def __init__(self, workspace, emit=send):
         self.send = emit
-        self.tasks = Tasks(workspace, emit)
+        self.tasks = Tasks(workspace, emit, reference_dir=Path(workspace).parent / "TaskIndex")
         self.voice = None
         self.stop = asyncio.Event()
         self.engine = None
@@ -55,7 +58,7 @@ class Hub:
                     self.next_refresh = time.monotonic() + 12
 
     async def microphone(self, config):
-        client = rec = det = io = None
+        client = rec = det = io = speaker = None
         temp = tempfile.TemporaryDirectory(prefix="openspeaker-voice-")
         try:
             self.send("state", "preparing")
@@ -68,12 +71,19 @@ class Hub:
             lib = C.CDLL(str(ASSETS / "lib/libSpeakerHub.dylib"))
             det = Detector(lib, ASSETS / "kws", config.get("name", DEFAULT_NAME))
             routing = config.get("tasks", True)
-            if routing:
+            voice = config.get("voice", "codex")
+            if voice not in ("codex", "melo"):
+                raise BridgeError("请先选择语音引擎。")
+            local = voice == "melo"
+            if routing or local:
                 rec = await asyncio.to_thread(Recognizer, lib, ASSETS / "asr")
+            if local:
+                speaker = Melo(lib, ASSETS / "tts")
+                await asyncio.to_thread(speaker.open)
             if self.stop.is_set():
                 return
             self.send("state", "checking")
-            client = Codex(Path(temp.name))
+            client = (TextClient if local else Codex)(Path(temp.name))
             opening = asyncio.create_task(client.open())
             stopping = asyncio.create_task(self.stop.wait())
             await asyncio.wait([opening, stopping], return_when=asyncio.FIRST_COMPLETED)
@@ -85,13 +95,20 @@ class Hub:
             await opening
             self.send("account", client.plan)
             self.tasks.details = bool(config.get("details", False))
-            self.tasks.ordered = []
-            self.tasks.last_focus = None
+            if (
+                routing
+                and self.tasks.ready
+                and self.tasks.client.account_scope != client.account_scope
+            ):
+                raise BridgeError("语音账号已更换，请重启应用后重试。")
+
+            if routing and not self.tasks.ready:
+                self.tasks.restore(client.account_scope)
 
             def factory(c, signal, audio):
-                return RoutedVoice(c, signal, audio, self.tasks, rec)
+                return RoutedVoice(c, signal, audio, self.tasks, rec, speaker, controls=routing)
 
-            kw = {"live_class": factory} if routing else {}
+            kw = {"live_class": factory} if routing or local else {}
             e = Engine(
                 io,
                 det,
@@ -100,6 +117,7 @@ class Hub:
                 config.get("mode", "chat"),
                 int(config.get("seconds", 45)),
                 bool(config.get("cue", True)),
+                duplex=Duplex() if config.get("duplex", True) else None,
                 **kw,
             )
             self.engine = e
@@ -129,7 +147,7 @@ class Hub:
                     e.frame(b)
                 await e.tick()
                 if now - level >= 0.15:
-                    if e.live and (not routing or getattr(e.live, "remote", None)):
+                    if e.live and not local and (not routing or getattr(e.live, "remote", None)):
                         live_time += now - level
                     if live_time >= 300:
                         raise BridgeError("本次累计实时问答已达 5 分钟，已停止监听。")
@@ -163,6 +181,8 @@ class Hub:
                 det.close()
             if rec:
                 await asyncio.to_thread(rec.close)
+            if speaker:
+                await asyncio.to_thread(speaker.close)
             temp.cleanup()
             self.send("stopped", True)
 
@@ -170,6 +190,13 @@ class Hub:
         self.send("updating", True)
         try:
             cmd = msg.get("cmd")
+            if cmd == "forget":
+                async with self.tasks.lock:
+                    await self.tasks.ensure()
+                    self.tasks.forget()
+                    self.tasks.publish()
+                    self.send("taskInfo", "已清除上次的语音编号和指代。Codex 任务保留。")
+                return
             if cmd == "refresh":
                 async with self.tasks.lock:
                     await self.tasks.refresh()
@@ -189,7 +216,8 @@ class Hub:
             ):
                 return
             action = Intent(
-                cmd, msg.get("key", "") if cmd == "confirm" else str(msg.get("text", ""))[:610]
+                cmd,
+                msg.get("key", "") if cmd == "confirm" else str(msg.get("text", ""))[:610],
             )
             result = await self.tasks.handle(action, "screen", explicit)
             self.send("taskInfo", result)
@@ -219,7 +247,15 @@ class Hub:
                 self.engine.ended = True
         elif cmd == "quit":
             self.shutting_down = True
-        elif cmd in ("refresh", "new", "append", "status", "confirm", "cancel"):
+        elif cmd in (
+            "refresh",
+            "new",
+            "append",
+            "status",
+            "confirm",
+            "cancel",
+            "forget",
+        ):
             if not self.action or self.action.done():
                 self.action = asyncio.create_task(self.screen(msg))
             else:

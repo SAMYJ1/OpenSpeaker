@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import activity
+import narration
 from task_intent import Intent, intent
 from tasks import Task, Tasks
 
@@ -34,7 +35,8 @@ class ChineseCommands(unittest.TestCase):
     def test_actions(self):
         self.assertEqual(intent("帮我新建一个任务，写三条建议"), Intent("new", "写三条建议"))
         self.assertEqual(
-            intent("给第一个任务追加一条要求，只用中文。"), Intent("append", "只用中文", 1)
+            intent("给第一个任务追加一条要求，只用中文。"),
+            Intent("append", "只用中文", 1),
         )
         self.assertEqual(intent("新建一个任务"), Intent("new"))
         self.assertEqual(intent("确认创建").op, "confirm_new")
@@ -69,7 +71,12 @@ class LocalActivity(unittest.TestCase):
     def put(self, kind, **kw):
         with self.file.open("a", encoding="utf8") as f:
             f.write(
-                json.dumps({"type": "event_msg", "payload": dict(type=kind, turn_id="turn1", **kw)})
+                json.dumps(
+                    {
+                        "type": "event_msg",
+                        "payload": dict(type=kind, turn_id="turn1", **kw),
+                    }
+                )
                 + "\n"
             )
 
@@ -94,9 +101,13 @@ class LocalActivity(unittest.TestCase):
             },
         )
         self.put(
-            "item_completed", item={"type": "Reasoning", "content": [{"text": "not for display"}]}
+            "item_completed",
+            item={"type": "Reasoning", "content": [{"text": "not for display"}]},
         )
-        self.put("item_completed", item={"type": "CommandExecution", "content": "not for display"})
+        self.put(
+            "item_completed",
+            item={"type": "CommandExecution", "content": "not for display"},
+        )
         self.assertEqual(self.inspect().note, "正在校验")
         self.put("task_complete", last_agent_message="校验完成")
         self.assertEqual(self.inspect().note, "校验完成")
@@ -114,7 +125,7 @@ class LocalActivity(unittest.TestCase):
         self.assertEqual(self.inspect().state, "unknown")
 
     def test_privacy(self):
-        s = activity.safe("测试 https://example.invalid/private 密码:12345678 0123456789123")
+        s = narration.safe("测试 https://example.invalid/private 密码:12345678 0123456789123")
         self.assertNotIn("private", s)
         self.assertNotIn("123456", s)
 
@@ -142,7 +153,10 @@ class FakeClient:
             return {"turnId": kw["expectedTurnId"]}
         if op == "thread/queue/add":
             return {
-                "queuedSubmission": {"id": "q", "clientUserMessageId": kw["clientUserMessageId"]}
+                "queuedSubmission": {
+                    "id": "q",
+                    "clientUserMessageId": kw["clientUserMessageId"],
+                }
             }
         raise AssertionError(op)
 
@@ -199,7 +213,7 @@ class GuardedTasks(unittest.IsolatedAsyncioTestCase):
         reply = await self.m.spoken("给刚才的任务追加要求，列个表格")
         self.assertIn("编号", reply)
         self.assertIsNone(self.m.pending)
-        self.m.list_until = 0
+        self.m.forget()
         await self.m.spoken("给第一个任务追加要求，列个表格")
         self.assertIsNone(self.m.pending)
 

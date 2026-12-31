@@ -1,18 +1,16 @@
 """Separate local task dialogue from a normal subscription voice call."""
 
 import asyncio
-import contextlib
 import ctypes as C
 import re
-import tempfile
 import threading
 import time
-import wave
 from collections import deque
-from pathlib import Path
 
+from narration import voice_safe
 from session import BridgeError, Live
-from task_intent import intent
+from task_intent import intent, task_followup
+from text_chat import TextChat
 
 
 class Recognizer:
@@ -23,7 +21,13 @@ class Recognizer:
         lib.mb_recognizer_new.restype = C.c_void_p
         lib.mb_recognizer_free.argtypes = [C.c_void_p]
         lib.mb_recognizer_free.restype = None
-        lib.mb_recognize.argtypes = [C.c_void_p, C.c_char_p, C.c_int, C.c_void_p, C.c_int]
+        lib.mb_recognize.argtypes = [
+            C.c_void_p,
+            C.c_char_p,
+            C.c_int,
+            C.c_void_p,
+            C.c_int,
+        ]
         lib.mb_recognize.restype = C.c_int
         self.handle = lib.mb_recognizer_new(str(folder).encode())
         if not self.handle:
@@ -44,45 +48,6 @@ class Recognizer:
             if self.handle:
                 self.lib.mb_recognizer_free(self.handle)
                 self.handle = None
-
-
-async def synthesize(text):
-    """Only sanitized short replies. No input recording or shell interpolation."""
-    text = re.sub(r"[\[\]<>\x00-\x1f]", " ", text)[:178]
-    with tempfile.TemporaryDirectory(prefix="openspeaker-reply-") as d:
-        dest = Path(d) / "reply.wav"
-        proc = await asyncio.create_subprocess_exec(
-            "/usr/bin/say",
-            "-v",
-            "Tingting",
-            "-r",
-            "238",
-            "-f",
-            "-",
-            "-o",
-            str(dest),
-            "--file-format=WAVE",
-            "--data-format=LEI16@48000",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        try:
-            await asyncio.wait_for(proc.communicate(text.encode()), 10)
-        finally:
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.terminate()
-                await proc.wait()
-        if proc.returncode != 0:
-            raise BridgeError("本地语音合成失败，请安装普通话声音 Tingting。")
-        with wave.open(str(dest), "rb") as wav:
-            if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (48000, 1, 2):
-                raise BridgeError("本地语音格式不符。")
-            raw = wav.readframes(48000 * 50)
-        if not raw:
-            raise BridgeError("没有生成本地回答。")
-        return raw
 
 
 class SpeechBuffer:
@@ -108,7 +73,16 @@ class RoutedVoice:
     """Classifies one post-wake utterance locally. Never trusts model output as a command."""
 
     def __init__(
-        self, client, signal, audio, tasks, recognizer, speaker=synthesize, live_type=Live
+        self,
+        client,
+        signal,
+        audio,
+        tasks,
+        recognizer,
+        speaker=None,
+        live_type=Live,
+        *,
+        controls=True,
     ):
         self.client = client
         self.signal = signal
@@ -116,6 +90,9 @@ class RoutedVoice:
         self.tasks = tasks
         self.recognizer = recognizer
         self.speaker = speaker
+        self.chat = TextChat(client) if speaker is not None else None
+        self.controls = controls
+        self.task_audio = False
         self.live_type = live_type
         self.active = False
         self.done = False
@@ -124,11 +101,11 @@ class RoutedVoice:
         self.dispatch = None
         self.local_speaking = False
         self.remote_wait = False
-        self.external_answer = None
+        self.interrupted = False
         self.remote_since = 0
         self.defer_cue = True
-        self.replied_local = False
         self.handled = 0
+        self.allow_query_correction = False
 
     @property
     def busy(self):
@@ -142,6 +119,18 @@ class RoutedVoice:
     async def connect(self):
         self.active = True
         self.signal("ready", "")
+
+    def interrupt(self):
+        # The readback can be stopped, but never cancel a request being submitted.
+        if self.local_speaking and self.busy:
+            self.dispatch.cancel()
+        if self.remote:
+            self.remote.interrupt()
+        self.remote_wait = False
+        self.local_speaking = False
+        self.mic.clear()
+        self.interrupted = True
+        self.allow_query_correction = False
 
     def flush_sentence(self):
         if self.done or self.busy or self.mic.empty() or self.remote_wait:
@@ -159,10 +148,50 @@ class RoutedVoice:
         if obj:
             await obj.close()
 
+    def read_query(self, text):
+        action = intent(text, False)
+        if action:
+            if action.op not in ("status", "list", "summary", "recent"):
+                return None
+            return action
+        return task_followup(text, bool(self.tasks.ordered or self.tasks.last_focus))
+
+    async def recover_lookup(self, spoken, request):
+        try:
+            self.signal("task_takeover", "")
+            self.signal("user", spoken[:350])
+            if self.remote and not self.speaker:
+                self.remote.interrupt()
+            self.remote_wait = False
+            if self.done:
+                return
+            if request.op not in ("list", "summary", "status", "recent"):
+                return
+            answer = await self.tasks.handle(request)
+            if not self.done:
+                await self._speak(answer)
+        except (BridgeError, TimeoutError, OSError, ValueError):
+            self.signal("failed", "未能读取任务，请刷新任务列表。")
+
     def forwarding(self, k, v):
         if self.done or not self.remote:
             return
-        if k in ("user", "assistant", "failed"):
+        if (
+            k in ("heard", "user")
+            and self.allow_query_correction
+            and not self.tasks.pending
+            and not self.tasks.draft
+        ):
+            query = self.read_query(v)
+            if query:
+                # A final user transcript can only repair a missed read. Never use a
+                # model reply, partial transcript or confirmation to modify a task.
+                self.allow_query_correction = False
+                if self.busy:
+                    self.dispatch.cancel()
+                self.dispatch = asyncio.create_task(self.recover_lookup(v, query))
+                return
+        if k == "failed" or (not self.task_audio and k in ("user", "assistant")):
             self.signal(k, v)
 
     def return_audio(self, pcm):
@@ -172,8 +201,32 @@ class RoutedVoice:
             self.remote_wait = False
         self.audio(pcm)
 
-    async def _speak(self, msg):
+    async def _connect_remote(self):
+        if not self.remote:
+            self.remote = self.live_type(self.client, self.forwarding, self.return_audio)
+            self.signal("connecting_voice", "")
+            await asyncio.wait_for(self.remote.connect(), 28)
+        return self.remote
+
+    def _waiting(self):
+        self.remote_wait = True
+        self.remote_since = time.monotonic()
+        self.signal("forwarded", "")
+
+    async def _speak(self, msg, task=True):
+        msg = voice_safe(msg)
+        self.allow_query_correction = False
+        self.task_audio = task
+        source = "任务" if task else "问答"
+        self.signal("speaker", source + (" · MeloTTS" if self.speaker else " · GPT-Live"))
+        # Receipts on screen always come from the task service, never a model paraphrase.
         self.signal("assistant", msg)
+        if not self.speaker:
+            remote = await self._connect_remote()
+            if not self.done:
+                self._waiting()
+                await remote.narrate(msg)
+            return
         self.local_speaking = True
         try:
             reply = await self.speaker(msg)
@@ -194,37 +247,64 @@ class RoutedVoice:
             if self.done:
                 return
             self.tasks.expire()
-            action = intent(text, self.tasks.pending is not None)
+            action = intent(text, self.tasks.pending is not None) if self.controls else None
+            if self.controls and not action and not self.tasks.draft and not self.tasks.pending:
+                action = self.read_query(text)
             if not text or text in ("嗯。", "。", "啊。"):
+                self.signal("resumed", "")
+                return
+            was_barge = self.interrupted
+            self.interrupted = False
+            if re.fullmatch(
+                r"(?:请|先|好)?(?:停|停下|别说了|不要说了|不用说了|先别说了|打住|等一下|等一等|停一下|停止播报|暂停一下|不用继续说了)[。！!，,. ]*",
+                text,
+            ):
+                self.signal("user", text)
+                self.signal("resumed", "")
+                return
+            if was_barge and self.tasks.pending and action and action.op.startswith("confirm"):
+                self.signal("user", text)
+                await self._speak("为避免误操作，请等提示结束再确认。")
                 return
             self.handled += 1
-            if action or self.tasks.pending or self.tasks.draft:
+            if self.controls and (action or self.tasks.pending or self.tasks.draft):
                 self.signal("user", text[:380])
-                await self._stop_remote()
+                self.allow_query_correction = False
                 if self.done:
                     return
                 try:
-                    reply = await self.tasks.spoken(text)
+                    if (
+                        action
+                        and not self.tasks.draft
+                        and action.op in ("status", "list", "recent", "summary")
+                    ):
+                        reply = await self.tasks.handle(action)
+                    else:
+                        reply = await self.tasks.spoken(text)
                 except (BridgeError, TimeoutError, OSError, ValueError):
                     reply = "未收到可靠回执，请查看 Codex。不会自动重试。"
                 if not self.done:
                     await self._speak(reply)
                 return
-            if re.search("任务|追加要求|确认新建|确认追加|[Cc]odex", text):
+            if self.controls and re.search("任务|追加要求|确认新建|确认追加|[Cc]odex", text):
                 self.signal("user", text[:380])
                 await self._speak("没听清任务口令，请说列出任务、查询进度、新建任务，或追加要求。")
                 return
-            # A generic question keeps the direct subscription conversation. Do not
-            # upload stored task records, assistant responses, or local control commands.
-            if not self.remote:
-                self.remote = self.live_type(self.client, self.forwarding, self.return_audio)
-                self.signal("connecting_voice", "")
-                await asyncio.wait_for(self.remote.connect(), 28)
+            if self.chat:
+                self.signal("user", text[:380])
+                self.signal("speaker", "问答 · MeloTTS")
+                answer = await self.chat.ask(text)
+                if not self.done:
+                    await self._speak(answer, task=False)
+                return
+            remote = await self._connect_remote()
             if self.done:
                 return
-            self.remote_wait = True
-            self.remote_since = time.monotonic()
-            self.signal("forwarded", "")
+            self.task_audio = False
+            remote.reading = False
+            self.signal("speaker", "问答 · GPT-Live")
+            self.allow_query_correction = self.controls
+            self._waiting()
             for pos in range(0, len(pcm), 640):
                 while self.remote.mic.queue.qsize() > 280 and not self.done:
                     await asyncio.sleep(0.02)
@@ -246,4 +326,6 @@ class RoutedVoice:
             self.dispatch.cancel()
             await asyncio.gather(self.dispatch, return_exceptions=True)
         await self._stop_remote()
+        if self.chat and self.client:
+            self.chat.close()
         self.tasks.forget_voice()
