@@ -1,0 +1,166 @@
+/* Offline keyword + speech/silence detection. No microphone, network or files written here. */
+#include "c-api.h"
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+typedef struct {
+    const SherpaOnnxKeywordSpotter *spotter;
+    const SherpaOnnxOnlineStream *stream;
+    const SherpaOnnxVoiceActivityDetector *vad;
+    float window[512];
+    int fill;
+    int speech;
+} MBDetector;
+
+void mb_detector_free(MBDetector *d) {
+    if (!d)
+        return;
+    if (d->stream)
+        SherpaOnnxDestroyOnlineStream(d->stream);
+    if (d->spotter)
+        SherpaOnnxDestroyKeywordSpotter(d->spotter);
+    if (d->vad)
+        SherpaOnnxDestroyVoiceActivityDetector(d->vad);
+    free(d);
+}
+
+MBDetector *mb_detector_new(const char *base, const char *keywords, float score, float threshold) {
+    if (!base || !keywords || !*keywords || strlen(base) > 3600 || strlen(keywords) > 8192)
+        return NULL;
+    char enc[4096], dec[4096], join[4096], tokens[4096], vad[4096];
+    snprintf(enc, sizeof enc, "%s/encoder.onnx", base);
+    snprintf(dec, sizeof dec, "%s/decoder.onnx", base);
+    snprintf(join, sizeof join, "%s/joiner.onnx", base);
+    snprintf(tokens, sizeof tokens, "%s/tokens.txt", base);
+    snprintf(vad, sizeof vad, "%s/silero.onnx", base);
+    SherpaOnnxKeywordSpotterConfig c = {0};
+    c.feat_config.sample_rate = 16000;
+    c.feat_config.feature_dim = 80;
+    c.model_config.transducer.encoder = enc;
+    c.model_config.transducer.decoder = dec;
+    c.model_config.transducer.joiner = join;
+    c.model_config.tokens = tokens;
+    c.model_config.num_threads = 1;
+    c.model_config.provider = "cpu";
+    c.model_config.model_type = "zipformer2";
+    c.max_active_paths = 4;
+    c.num_trailing_blanks = 1;
+    c.keywords_score = score;
+    c.keywords_threshold = threshold;
+    c.keywords_buf = keywords;
+    c.keywords_buf_size = (int)strlen(keywords);
+    MBDetector *d = calloc(1, sizeof *d);
+    if (!d)
+        return NULL;
+    d->spotter = SherpaOnnxCreateKeywordSpotter(&c);
+    if (!d->spotter)
+        goto fail;
+    d->stream = SherpaOnnxCreateKeywordStream(d->spotter);
+    if (!d->stream)
+        goto fail;
+    SherpaOnnxVadModelConfig v = {0};
+    v.silero_vad.model = vad;
+    v.silero_vad.threshold = .47f;
+    v.silero_vad.min_silence_duration = .36f;
+    v.silero_vad.min_speech_duration = .11f;
+    v.silero_vad.max_speech_duration = 25;
+    v.silero_vad.window_size = 512;
+    v.sample_rate = 16000;
+    v.num_threads = 1;
+    v.provider = "cpu";
+    d->vad = SherpaOnnxCreateVoiceActivityDetector(&v, 32);
+    if (!d->vad)
+        goto fail;
+    return d;
+fail:
+    mb_detector_free(d);
+    return NULL;
+}
+
+void mb_reset(MBDetector *d) {
+    if (!d)
+        return;
+    SherpaOnnxDestroyOnlineStream(d->stream);
+    d->stream = SherpaOnnxCreateKeywordStream(d->spotter);
+    SherpaOnnxVoiceActivityDetectorReset(d->vad);
+    d->fill = d->speech = 0;
+}
+int mb_detect(MBDetector *d, const int16_t *pcm, int n, int enableKWS) {
+    if (!d || !d->stream || !pcm || n < 1 || n > 2048)
+        return -1;
+    float buf[2048];
+    int match = 0;
+    for (int i = 0; i < n; i++) {
+        buf[i] = pcm[i] * (1.0f / 32768.0f);
+        d->window[d->fill++] = buf[i];
+        if (d->fill == 512) {
+            SherpaOnnxVoiceActivityDetectorAcceptWaveform(d->vad, d->window, 512);
+            d->speech = SherpaOnnxVoiceActivityDetectorDetected(d->vad);
+            while (!SherpaOnnxVoiceActivityDetectorEmpty(d->vad))
+                SherpaOnnxVoiceActivityDetectorPop(d->vad);
+            d->fill = 0;
+        }
+    }
+    if (enableKWS) {
+        SherpaOnnxOnlineStreamAcceptWaveform(d->stream, 16000, buf, n);
+        while (SherpaOnnxIsKeywordStreamReady(d->spotter, d->stream)) {
+            SherpaOnnxDecodeKeywordStream(d->spotter, d->stream);
+            const SherpaOnnxKeywordResult *r = SherpaOnnxGetKeywordResult(d->spotter, d->stream);
+            if (r && r->keyword && *r->keyword) {
+                match = !strcmp(r->keyword, "END") ? 4 : (!strcmp(r->keyword, "NATIVE") ? 8 : 2);
+                SherpaOnnxResetKeywordStream(d->spotter, d->stream);
+            }
+            if (r)
+                SherpaOnnxDestroyKeywordResult(r);
+        }
+    }
+    return (d->speech ? 1 : 0) | match;
+}
+
+#ifdef MB_TEST_ASR
+/* Only used to verify synthetic speech in the developer test harness. */
+int mb_decode(const char *dir, const int16_t *pcm, int n, char *out, int limit) {
+    if (n < 1 || n > 16000 * 80)
+        return 0;
+    char model[4096], tok[4096];
+    snprintf(model, sizeof model, "%s/model.int8.onnx", dir);
+    snprintf(tok, sizeof tok, "%s/tokens.txt", dir);
+    SherpaOnnxOfflineRecognizerConfig c = {0};
+    c.feat_config.sample_rate = 16000;
+    c.feat_config.feature_dim = 80;
+    c.model_config.sense_voice.model = model;
+    c.model_config.sense_voice.language = "zh";
+    c.model_config.sense_voice.use_itn = 1;
+    c.model_config.tokens = tok;
+    c.model_config.num_threads = 3;
+    c.model_config.provider = "cpu";
+    c.decoding_method = "greedy_search";
+    const SherpaOnnxOfflineRecognizer *r = SherpaOnnxCreateOfflineRecognizer(&c);
+    if (!r)
+        return 0;
+    const SherpaOnnxOfflineStream *s = SherpaOnnxCreateOfflineStream(r);
+    float *samples = calloc(n, sizeof(float));
+    if (!s || !samples) {
+        if (s)
+            SherpaOnnxDestroyOfflineStream(s);
+        SherpaOnnxDestroyOfflineRecognizer(r);
+        free(samples);
+        return 0;
+    }
+    for (int i = 0; i < n; i++)
+        samples[i] = pcm[i] / 32768.f;
+    SherpaOnnxAcceptWaveformOffline(s, 16000, samples, n);
+    SherpaOnnxDecodeOfflineStream(r, s);
+    const SherpaOnnxOfflineRecognizerResult *result = SherpaOnnxGetOfflineStreamResult(s);
+    if (result && result->text)
+        snprintf(out, limit, "%s", result->text);
+    if (result)
+        SherpaOnnxDestroyOfflineRecognizerResult(result);
+    free(samples);
+    SherpaOnnxDestroyOfflineStream(s);
+    SherpaOnnxDestroyOfflineRecognizer(r);
+    return 1;
+}
+#endif

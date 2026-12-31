@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>OpenSpeaker</string>
+<key>CFBundleDisplayName</key><string>OpenSpeaker</string>
+<key>CFBundleIdentifier</key><string>dev.openspeaker.mac</string>
+<key>CFBundleExecutable</key><string>OpenSpeaker</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleIconFile</key><string>OpenSpeaker.icns</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>NSMicrophoneUsageDescription</key><string>使用 USB 音箱在本地检测唤醒词。唤醒后将对话语音传给通过 ChatGPT 登录的 Codex。</string>
+</dict></plist>
