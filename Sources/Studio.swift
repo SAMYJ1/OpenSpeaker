@@ -2,6 +2,7 @@ import AVFoundation
 import AppKit
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct Utterance: Identifiable {
   let id = UUID()
@@ -346,6 +347,68 @@ struct MainView: View {
       : "唤醒后持续发送语音给 GPT-Live，至结束对话或超时"
   }
   var statusColor: Color { model.listening ? .blue : accent }
+  var profile: VoiceProfile {
+    VoiceProfile(
+      wake: wake, mode: mode, window: window, volume: volume, cue: cue, limit: limit,
+      voice: voice, duplex: duplex)
+  }
+  private func exportProfile() {
+    guard !model.busy else { return }
+    do {
+      let data = try profile.encoded()
+      let panel = NSSavePanel()
+      panel.allowedContentTypes = [.json]
+      panel.nameFieldStringValue = "OpenSpeaker-语音设置.json"
+      panel.message = "只包含唤醒词和语音偏好。账号、任务、Agent 和快捷指令保留在本机。"
+      guard panel.runModal() == .OK, let url = panel.url else { return }
+      try data.write(to: url, options: .atomic)
+      model.message = ""
+      model.taskInfo = "已导出语音设置。传到另一台 Mac 后可从「迁移」导入。"
+      model.taskFailure = false
+    } catch {
+      model.message = "导出失败，请检查唤醒词和保存位置。"
+    }
+  }
+  private func importProfile() {
+    guard !model.busy else { return }
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.json]
+    panel.allowsMultipleSelection = false
+    panel.resolvesAliases = false
+    panel.message = "选择 OpenSpeaker 导出的语音设置。导入前可核对内容。"
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    do {
+      let value = try VoiceProfile.read(url)
+      let engine = value.voice == "codex" ? "GPT-Live" : "本机 MeloTTS"
+      let kind = ["auto": "自动判断", "chat": "连续对话", "each": "每句唤醒"][value.mode] ?? ""
+      let alert = NSAlert()
+      alert.messageText = "应用这份语音设置？"
+      alert.informativeText = """
+        唤醒词　\(value.wake)
+        声音　\(engine)　·　增益 \(Int(value.volume * 100))%
+        \(kind)　·　追问 \(value.window) 秒　·　监听 \(value.limit / 60) 分钟
+        提示音\(value.cue ? "开启" : "关闭")　·　本机智能插话\(value.duplex ? "开启" : "关闭")
+
+        不自动开启麦克风。账号、任务权限、Agent 和 Dot 入口保留本机设置。
+        """
+      alert.addButton(withTitle: "取消")
+      alert.addButton(withTitle: "导入语音设置")
+      guard alert.runModal() == .alertSecondButtonReturn, !model.busy else { return }
+      wake = value.wake
+      mode = value.mode
+      window = value.window
+      volume = value.volume
+      cue = value.cue
+      limit = value.limit
+      voice = value.voice
+      duplex = value.duplex
+      model.message = ""
+      model.taskInfo = "语音设置已导入。开始监听前请核对这台 Mac 的登录和任务设置。"
+      model.taskFailure = false
+    } catch {
+      model.message = "无法读取这份语音设置，请检查文件格式、唤醒词和版本。现有设置保持不变。"
+    }
+  }
   var guide: String {
     switch model.phase {
     case "standby": return "本地识别中 · 说「" + firstName + "」或其他已设称呼"
@@ -389,6 +452,13 @@ struct MainView: View {
           systemImage: "person.crop.circle"
         )
         .font(.callout).foregroundStyle(.secondary)
+        Menu("迁移") {
+          Button("导出语音设置…", action: exportProfile)
+          Button("导入语音设置…", action: importProfile)
+        }.fixedSize().disabled(
+          model.busy || model.settings || model.proposal != nil || model.updating
+        )
+        .help("在不同 Mac 之间迁移唤醒词、声音和对话偏好，不复制账号或任务。")
         Button {
           model.refresh()
         } label: {

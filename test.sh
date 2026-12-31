@@ -9,6 +9,8 @@ if [[ ! -x "$py" ]]; then echo 'Build first with ./build.sh'; exit 1; fi
 export PYTHONPATH="$root/Sources:$build/offlinePackages"
 export PYTHONNOUSERSITE=1
 "$py" -B -m unittest discover -s Tests -v
+swiftc -parse-as-library Sources/VoiceProfile.swift Tests/VoiceProfileCheck.swift -o "$build/check-voice-profile"
+"$build/check-voice-profile"
 case "${1:-}" in
     "") exit 0 ;;
     --speech|--subscription|--conversation|--local-conversation|--early-stop|--usb-silent|--lan)
