@@ -11,11 +11,17 @@ export PYTHONNOUSERSITE=1
 "$py" -B -m unittest discover -s Tests -v
 case "${1:-}" in
     "") exit 0 ;;
-    --speech|--subscription|--conversation|--local-conversation|--early-stop)
+    --speech|--subscription|--conversation|--local-conversation|--early-stop|--usb-silent|--lan)
         command -v ffmpeg >/dev/null || { echo 'ffmpeg is required for generated speech.'; exit 1; }
         if [[ ! -f "$build/assets/lib/libSpeakerHub.dylib" ]]; then echo 'Build first with ./build.sh'; exit 1; fi
         if [[ "$1" == --subscription ]]; then
            "$py" -B -u Tests/voice_check.py --assets "$build/assets" --subscription
+        elif [[ "$1" == --lan ]]; then
+           export PYTHONPATH="$PYTHONPATH:$root/Tests"
+           "$py" -B -u Edge/Tools/replay.py
+        elif [[ "$1" == --usb-silent ]]; then
+           clang -O2 -Wall -Werror -fobjc-arc -dynamiclib -framework Foundation -framework CoreAudio Tests/USBMuted.m -o "$build/silent.dylib"
+           "$py" -B -u Tests/conversation.py --assets "$build/assets" --subscription --silent-usb "$build/silent.dylib"
         elif [[ "$1" == --conversation ]]; then
            "$py" -B -u Tests/conversation.py --assets "$build/assets" --subscription
         elif [[ "$1" == --early-stop ]]; then
@@ -27,5 +33,5 @@ case "${1:-}" in
            "$py" -B -u Tests/routing_check.py --assets "$build/assets"
            "$py" -B -u Tests/doubletalk.py --assets "$build/assets"
         fi ;;
-    *) echo 'Unknown argument. Try ./test.sh, ./test.sh --speech, --subscription, --conversation, --early-stop or --local-conversation.'; exit 1 ;;
+    *) echo 'Unknown argument. Try ./test.sh, ./test.sh --speech, --subscription, --conversation, --lan, --usb-silent, --early-stop or --local-conversation.'; exit 1 ;;
 esac

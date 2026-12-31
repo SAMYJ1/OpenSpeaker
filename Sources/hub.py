@@ -10,8 +10,11 @@ import tempfile
 import time
 from pathlib import Path
 
+from agents import AgentSpec, probe_agent
 from bridge import Engine, send
 from echo import Duplex
+from handoff import Handoff
+from live_tasks import NativeVoice
 from local_voice import Melo
 from router import Recognizer, RoutedVoice
 from semantic import TurnModel
@@ -36,6 +39,15 @@ class Hub:
         self.action = None
         self.monitor = None
         self.next_refresh = 0
+        self.destination = None
+
+    def request_handoff(self, name):
+        if not self.engine or self.stop.is_set():
+            return False
+        self.destination = name
+        self.engine.ended = True
+        self.stop.set()
+        return True
 
     async def observe(self):
         while True:
@@ -72,13 +84,17 @@ class Hub:
             lib = C.CDLL(str(ASSETS / "lib/libSpeakerHub.dylib"))
             det = Detector(lib, ASSETS / "kws", config.get("name", DEFAULT_NAME))
             routing = config.get("tasks", True)
+            if routing:
+                self.tasks.agent = AgentSpec.load(config.get("agent", {}))
+            handoff = Handoff.from_settings(config.get("dot", {}), self.request_handoff)
+            self.destination = None
             voice = config.get("voice", "codex")
             if voice not in ("codex", "melo"):
                 raise BridgeError("请先选择语音引擎。")
             local = voice == "melo"
-            if routing or local or config.get("duplex", True):
+            if local:
                 rec = await asyncio.to_thread(Recognizer, lib, ASSETS / "asr")
-            if config.get("duplex", True):
+            if local and config.get("duplex", True):
                 turns = await asyncio.to_thread(TurnModel, lib, ASSETS / "intent")
             if local:
                 speaker = Melo(lib, ASSETS / "tts")
@@ -109,9 +125,14 @@ class Hub:
                 self.tasks.restore(client.account_scope)
 
             def factory(c, signal, audio):
-                return RoutedVoice(c, signal, audio, self.tasks, rec, speaker, controls=routing)
+                if not local:
+                    return NativeVoice(
+                        c, signal, audio, self.tasks, controls=routing, handoff=handoff
+                    )
+                return RoutedVoice(
+                    c, signal, audio, self.tasks, rec, speaker, controls=routing, handoff=handoff
+                )
 
-            kw = {"live_class": factory} if routing or local else {}
             e = Engine(
                 io,
                 det,
@@ -120,10 +141,10 @@ class Hub:
                 config.get("mode", "chat"),
                 int(config.get("seconds", 45)),
                 bool(config.get("cue", True)),
-                duplex=Duplex() if config.get("duplex", True) else None,
+                duplex=Duplex() if not local or config.get("duplex", True) else None,
                 overlap_recognizer=rec,
                 turn_model=turns,
-                **kw,
+                live_class=factory,
             )
             self.engine = e
             if self.stop.is_set():
@@ -152,7 +173,7 @@ class Hub:
                     e.frame(b)
                 await e.tick()
                 if now - level >= 0.15:
-                    if e.live and not local and (not routing or getattr(e.live, "remote", None)):
+                    if e.live and not local:
                         live_time += now - level
                     if live_time >= 300:
                         raise BridgeError("本次累计实时问答已达 5 分钟，已停止监听。")
@@ -192,11 +213,34 @@ class Hub:
                 await asyncio.to_thread(turns.close)
             temp.cleanup()
             self.send("stopped", True)
+            if self.destination and not self.shutting_down:
+                self.send("handoff", self.destination)
+            self.destination = None
 
     async def screen(self, msg):
         self.send("updating", True)
         try:
             cmd = msg.get("cmd")
+            if cmd == "probe":
+                spec = AgentSpec.load(msg.get("agent", {}))
+                if spec.key == "codex":
+                    async with self.tasks.lock:
+                        await self.tasks.ensure()
+                        await self.tasks.client.check()
+                    label = "Codex · ChatGPT 登录和订阅已核验"
+                else:
+                    label = await probe_agent(spec)
+                self.send("agentStatus", label)
+                return
+            if cmd == "new":
+                self.tasks.agent = AgentSpec.load(msg.get("agent", {}))
+            if cmd == "result":
+                tid = msg.get("id", "")
+                task = self.tasks.external.get(tid)
+                if not task or task.turn != msg.get("turn") or task.state != "completed":
+                    raise BridgeError("当前没有这项任务的完整回复。")
+                self.send("externalResult", self.tasks.answers.get(tid, "没有可用的回复。"))
+                return
             if cmd == "forget":
                 async with self.tasks.lock:
                     await self.tasks.ensure()
@@ -255,6 +299,8 @@ class Hub:
         elif cmd == "quit":
             self.shutting_down = True
         elif cmd in (
+            "probe",
+            "result",
             "refresh",
             "new",
             "append",
@@ -294,7 +340,7 @@ class Hub:
                 await asyncio.gather(self.voice, return_exceptions=True)
             if self.action:
                 await asyncio.gather(self.action, return_exceptions=True)
-            await self.tasks.client.close()
+            await self.tasks.close()
             await asyncio.gather(self.monitor, return_exceptions=True)
 
 

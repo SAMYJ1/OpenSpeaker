@@ -5,8 +5,9 @@ import json
 import time
 from collections import deque
 
+from live_tasks import NativeVoice
 from overlap import Overlap
-from session import BridgeError, Live
+from session import BridgeError
 from terminal import Terminal, beep_pcm
 from wakeword import END, NATIVE, VOICE, WAKE
 
@@ -52,7 +53,7 @@ class Engine:
         mode="chat",
         seconds=45,
         cue=True,
-        live_class=Live,
+        live_class=None,
         duplex=None,
         overlap_recognizer=None,
         turn_model=None,
@@ -62,7 +63,7 @@ class Engine:
         self.codex = client
         self.emit = emit
         self.cue = cue
-        self.make_live = live_class
+        self.make_live = live_class or (lambda c, s, a: NativeVoice(c, s, a, None, controls=False))
         self.window = Window(mode, seconds)
         self.state = None
         self.live = None
@@ -86,6 +87,13 @@ class Engine:
         self.overlap_recognizer = overlap_recognizer
         self.overlap = None
         self.after_reply = None
+        self.native_input = False
+        self.native_confirmed_response = False
+        self.native_overlap = False
+
+    @property
+    def native(self):
+        return bool(getattr(self.live, "native", False))
 
     def state_change(self, name):
         if self.state != name:
@@ -101,19 +109,28 @@ class Engine:
         if name == "failed":
             self.fault = BridgeError(value)
             return
+        if name in ("taskInfo", "taskError", "taskWorking", "handoff"):
+            self.emit(name, value)
+            return
+        if name == "nativeInput":
+            self.native_input = bool(value)
+            if value:
+                self.native_confirmed_response = False
+                if self.out_speech:
+                    self.native_overlap = True
+                    self.barge_count += 1
+                    self.emit("barge", self.barge_count)
+                    self.emit("overlap", "live")
+            else:
+                self.window.last = self.now()
+                if self.native_overlap:
+                    self.emit("overlap", "")
+                    self.native_overlap = False
+            return
+        if name == "assistant" and self.native:
+            self.native_confirmed_response = True
         if name == "speaker":
             self.emit("speaker", value)
-            return
-        if name == "task_takeover":
-            self.drop_overlap()
-            self.io.flush()
-            if self.duplex:
-                self.duplex.stop_playback()
-            self.playing = False
-            self.out_speech = False
-            self.buffer.clear()
-            self.prev_voice = False
-            self.state_change("waiting")
             return
         if name in ("user", "assistant"):
             self.emit(name, value)
@@ -122,13 +139,6 @@ class Engine:
             self.utterance = 0
             self.window.last = self.now()
             self.state_change("listening")
-            return
-        if name == "connecting_voice":
-            self.state_change("connecting")
-            return
-        if name == "forwarded":
-            self.state_change("waiting")
-            self.window.last = self.now()
             return
         if name == "ready":
             now = self.now()
@@ -149,12 +159,17 @@ class Engine:
             return
         peak = max(map(abs, memoryview(pcm).cast("h")), default=0)
         if peak > 125:
+            if self.native:
+                self.live.channel_tasks.output()
             if not self.out_speech:
                 self.buffer.clear()
                 self.prev_voice = False
                 if self.duplex:
                     self.duplex.begin()
-                    self.det.reset()
+                    if not self.native:
+                        self.det.reset()
+                if self.native:
+                    self.emit("speaker", "原生全双工 · GPT-Live")
                 self.state_change("speaking")
             self.out_speech = True
             self.recent_audio = now
@@ -180,6 +195,9 @@ class Engine:
 
     def wake(self, now):
         self.window.reset(now)
+        self.native_input = False
+        self.native_confirmed_response = False
+        self.native_overlap = False
         self.utterance = 0
         self.ended = False
         self.num_wakes += 1
@@ -307,11 +325,46 @@ class Engine:
             self.send_followup(item)
         return False
 
+    def native_frame(self, pcm, now):
+        # No local turn classifier, sentence buffering or assistant muting.
+        # Only echo removal and explicit local stop / native wake precede the peer.
+        if self.duplex:
+            pcm = self.duplex.process(pcm) if self.out_speech else self.duplex.residual(pcm)
+        flags = self.det.push(pcm)
+        if flags & (END | NATIVE):
+            self.ended = True
+            return
+        voice = bool(flags & VOICE)
+        self.live.channel_tasks.input(voice, self.out_speech)
+        if voice:
+            if not self.prev_voice:
+                self.utterance += 1
+            self.cue_after = 0
+            self.window.speak(now)
+        self.prev_voice = voice
+        if not self.live.active and not self.utterance:
+            # Only post-trigger audio is eligible during connection setup.
+            self.buffer.append(pcm)
+            return
+        if self.buffer:
+            for frame in self.buffer:
+                self.live.mic.push(frame)
+            self.buffer.clear()
+        # Always deliver both talkers' time, even during a slow task lookup
+        # or assistant playback. The model owns interruption decisions.
+        self.live.mic.push(pcm)
+
     def frame(self, pcm):
         if len(pcm) != 640:
             raise BridgeError("音频帧不完整。")
         now = self.now()
         if self.ended:
+            return
+        if self.native:
+            if not self.out_speech and self.playing and now < self.ignore_until:
+                self.live.mic.push(bytes(640))
+            else:
+                self.native_frame(pcm, now)
             return
         if self.out_speech or self.overlap:
             if self.duplex and self.live and self.live.active:
@@ -337,7 +390,7 @@ class Engine:
         if flags & END:
             self.ended = True
             return
-        if getattr(self.live, "busy", False) or getattr(self.live, "remote_wait", False):
+        if getattr(self.live, "busy", False):
             return
         # Only the post-trigger buffer can be submitted. Empty RTC packets contain silence.
         voice = bool(flags & VOICE)
@@ -359,6 +412,9 @@ class Engine:
 
     async def reset(self):
         self.ended = True
+        if self.native:
+            self.emit("overlap", "")
+            self.emit("taskWorking", False)
         self.drop_overlap()
         self.cue_after = 0
         self.buffer.clear()
@@ -381,6 +437,48 @@ class Engine:
         self.ended = False
         self.utterance = 0
         self.state_change("standby")
+
+    async def native_tick(self, now):
+        channel = self.live.channel_tasks
+        channel.maintain()
+        if self.out_speech:
+            if now - self.recent_audio <= 0.85 or self.io.pending() > 0.002:
+                return
+            self.out_speech = False
+            if self.duplex:
+                self.duplex.stop_playback()
+            self.io.flush()
+            self.playing = False
+            self.ignore_until = 0
+            self.window.replied(now)
+            self.utterance = 0
+            self.state_change("listening")
+        if self.prev_voice:
+            self.state_change("listening")
+            return
+        if (
+            self.window.one
+            and self.window.got_response
+            and self.native_confirmed_response
+            and not self.native_input
+            and not self.utterance
+            and not channel.busy
+            and not self.live.voice_confirmation
+            and now - self.recent_audio > 1.35
+        ):
+            await self.reset()
+            return
+        remaining = int(self.window.remaining(now) + 0.99)
+        if remaining <= 0:
+            await self.reset()
+            return
+        if self.utterance or channel.busy:
+            self.state_change("waiting")
+        else:
+            self.state_change("listening")
+        if remaining != self.last_wait:
+            self.last_wait = remaining
+            self.emit("remaining", remaining)
 
     async def tick(self):
         now = self.now()
@@ -408,6 +506,9 @@ class Engine:
                 self.buffer.clear()
                 self.ignore_until = now + 0.22
                 self.playing = True
+        if self.native:
+            await self.native_tick(now)
+            return
         if self.out_speech or self.overlap:
             finished = not self.out_speech or (
                 not getattr(self.live, "local_speaking", False)
@@ -431,15 +532,7 @@ class Engine:
             return
         if hasattr(self.live, "flush_sentence"):
             self.live.flush_sentence()
-            if self.live.busy or self.live.remote_wait:
-                if self.live.remote_wait:
-                    age = now - self.live.remote_since
-                    if getattr(self.live, "task_audio", False) and age > 14:
-                        raise BridgeError(
-                            "GPT-Live 未返回任务语音。请核对窗口里的回执，未重复提交。"
-                        )
-                    if age > 45:
-                        raise BridgeError("问答未返回音频，请重新唤醒。")
+            if self.live.busy:
                 if self.state != "connecting":
                     self.state_change("waiting")
                 return

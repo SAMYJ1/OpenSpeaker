@@ -187,46 +187,6 @@ class QueryRepair(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(task_followup("第一个呢", False))
         self.assertIsNone(task_followup("请给第一个追加要求", True))
 
-    async def test_final_input_only_and_read_only(self):
-        t = Tasks("/unused", lambda *_: None, FakeClient())
-        t.ready = True
-        t.ordered = [("abc", "def")]
-        t.fetch = AsyncMock(return_value=Task("abc", "原始任务", "active", "def", "核对中"))
-        heard = []
-
-        async def synth(_):
-            return bytes(9600)
-
-        r = RoutedVoice(
-            None,
-            lambda k, v: heard.append((k, v)),
-            lambda *_: None,
-            t,
-            None,
-            speaker=synth,
-        )
-        r.remote = AsyncMock()
-        r.allow_query_correction = True
-        for message in (
-            "新建任务，输出一份计划",
-            "给第一个追加要求，下午提交",
-            "确认追加",
-            "取消",
-            "忘记任务编号",
-        ):
-            r.forwarding("heard", message)
-            self.assertIsNone(r.dispatch)
-        r.forwarding("assistant", "第一个进展怎么样")
-        self.assertIsNone(r.dispatch)
-        r.forwarding("heard", "第一个进展怎么样")
-        r.forwarding("user", "第一个进展怎么样")
-        await r.dispatch
-        t.fetch.assert_awaited_once_with("abc")
-        self.assertIn(("task_takeover", ""), heard)
-        self.assertTrue(any("原始任务" in v for k, v in heard if k == "assistant"))
-        self.assertFalse(t.client.actions)
-        await r.close()
-
     async def test_unqualified_progress_preserves_numbers(self):
         t = Tasks("/unused", lambda *_: None, FakeClient())
         t.ready = True

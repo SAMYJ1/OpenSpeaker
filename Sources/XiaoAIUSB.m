@@ -216,8 +216,8 @@ void mb_flush(void) {
     }
     memset(&speaker, 0, sizeof speaker);
 }
-int mb_write(const int16_t *src, int n) {
-    if (!micIO || !src || n < 1 || n > BUFFER)
+static int enqueuePlayback(const int16_t *src, int n) {
+    if (!src || n < 1 || n > BUFFER)
         return -1;
     if (available(&speaker) + n > BUFFER)
         return -2;
@@ -225,6 +225,14 @@ int mb_write(const int16_t *src, int n) {
     for (int i = 0; i < n; i++)
         speaker.audio[(pos + i) % BUFFER] = src[i];
     atomic_store_explicit(&speaker.write, pos + n, memory_order_release);
+    return n;
+}
+int mb_write(const int16_t *src, int n) {
+    if (!micIO)
+        return -1;
+    int status = enqueuePlayback(src, n);
+    if (status < 0)
+        return status;
     if (!speakerIO) {
         if (!mb_ready() ||
             AudioDeviceCreateIOProcID(output, audioProc, &speaker, &speakerIO) != 0 ||

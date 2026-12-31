@@ -1,0 +1,91 @@
+"""Create a new, isolated host and terminal identity. Only the two leaves are kept."""
+
+import argparse
+import os
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+
+def issue(folder):
+    now = datetime.now(UTC)
+    root = Path(folder)
+    root.mkdir(mode=0o700, parents=False, exist_ok=False)
+
+    def new_key():
+        return ec.generate_private_key(ec.SECP256R1())
+
+    def name(label):
+        return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, label)])
+
+    issuer = name("OpenSpeaker local pairing")
+    key = new_key()
+
+    def chain(s, k):
+        return (
+            x509.CertificateBuilder()
+            .subject_name(s)
+            .issuer_name(issuer)
+            .public_key(k.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=3))
+            .not_valid_after(now + timedelta(days=90))
+        )
+
+    ca = (
+        chain(issuer, key)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), True)
+        .add_extension(
+            x509.KeyUsage(False, False, False, False, False, True, True, None, None), True
+        )
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False)
+        .sign(key, hashes.SHA256())
+    )
+    pem = serialization.Encoding.PEM
+
+    def write(path, data):
+        with path.open("xb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(data)
+
+    for part in ("host", "device"):
+        (root / part).mkdir(mode=0o700)
+    for part, peer, eku in [
+        ("host", "device", ExtendedKeyUsageOID.SERVER_AUTH),
+        ("device", "host", ExtendedKeyUsageOID.CLIENT_AUTH),
+    ]:
+        private = new_key()
+        identity = part + ".openspeaker.local"
+        cert = (
+            chain(name(identity), private)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), True)
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName(identity)]), False)
+            .add_extension(x509.ExtendedKeyUsage([eku]), False)
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(key.public_key()), False
+            )
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(private.public_key()), False)
+            .sign(key, hashes.SHA256())
+        )
+        write(root / part / "ca.pem", ca.public_bytes(pem))
+        write(
+            root / part / (part + ".key"),
+            private.private_bytes(
+                pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+            ),
+        )
+        write(root / part / (part + ".pem"), cert.public_bytes(pem))
+        write(root / peer / (part + ".der"), cert.public_bytes(serialization.Encoding.DER))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("new_directory", type=Path)
+    args = parser.parse_args()
+    os.umask(0o077)
+    issue(args.new_directory)
+    print("已创建本地配对材料，有效期 90 天。两端各自只需要自己的子目录。")

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from activity import Observation, observed, relative, writers
+from agents import CODEX_AGENT, AcpClient, AgentSpec
 from narration import brief, narration, safe
 from references import References
 from session import BridgeError, Codex
@@ -87,6 +88,8 @@ class Task:
     managed: bool = False
     project: str = ""
     position: int = 0
+    provider: str = "Codex"
+    transport: str = "codex"
 
     @property
     def running(self):
@@ -96,6 +99,8 @@ class Task:
     def route(self):
         if self.state != "active" or not self.turn:
             return ""
+        if self.transport == "acp":
+            return "acp_queue"
         return "steer" if self.managed else "queue"
 
     def card(self):
@@ -111,6 +116,8 @@ class Task:
             "updated": relative(self.updated),
             "project": self.project,
             "number": self.position,
+            "provider": self.provider,
+            "transport": self.transport,
         }
 
 
@@ -123,11 +130,14 @@ class Pending:
     deadline: float
     scope: str
     voice_ok: bool
+    agent: AgentSpec = CODEX_AGENT
 
     def display(self):
         return {
             "key": self.key,
             "operation": self.op,
+            "provider": self.agent.name,
+            "external": self.agent.key != "codex",
             "text": self.text,
             "title": self.target.title if self.target else "新建独立任务",
             "voiceOK": self.voice_ok,
@@ -142,6 +152,14 @@ class Tasks:
         self.emit = emit
         self.ready = False
         self.owned: dict[str, Task] = {}
+        self.agent = CODEX_AGENT
+        self.external = {}
+        self.answers = {}
+        self.runners = {}
+        self.acp_clients = {}
+        self.connectors = {}
+        self.after = {}
+        self.acp_factory = AcpClient
         self.pending: Pending | None = None
         self.snapshot: list[Task] = []
         self.ordered: list[tuple[str, str]] = []
@@ -326,6 +344,8 @@ class Tasks:
         )
 
     async def fetch(self, tid, open_files=None):
+        if tid.startswith("acp_"):
+            return self.external.get(tid)
         if tid in self.owned:
             t = (await self.client.rpc("thread/read", threadId=tid, includeTurns=False))["thread"]
             if t.get("id") != tid:
@@ -366,6 +386,7 @@ class Tasks:
                 r.state = "unknown"
             if r:
                 pool[tid] = r
+        pool.update(self.external)
         key = lambda r: (not r.running, not r.managed, -r.updated)
         rows = sorted(pool.values(), key=key)
         self.snapshot = rows[: max(12, sum(i.running for i in rows))]
@@ -440,9 +461,7 @@ class Tasks:
         self.publish()
         prefix = "本机部分状态无法核实。" if self.degraded else ""
         if not tasks:
-            return prefix + (
-                "没有找到最近的任务。" if recent else "目前没检测到正在执行的本机 Codex 任务。"
-            )
+            return prefix + ("没有找到最近的任务。" if recent else "目前没检测到正在执行的任务。")
         parts = []
         for k, r in enumerate(tasks[: 3 if summary else 4]):
             parts.append(
@@ -540,11 +559,20 @@ class Tasks:
         # Snapshot the turn. The live Task object will change with incoming events.
         if target:
             target = Task(**vars(target))
-        allow = scope == "voice" and op in ("new", "steer")
+        agent = (
+            self.agent
+            if op == "new"
+            else self.connectors.get(target.id, CODEX_AGENT)
+            if target
+            else CODEX_AGENT
+        )
+        allow = scope == "voice" and op in ("new", "steer") and agent.key == "codex"
         self.pending = Pending(
-            str(uuid.uuid4()), op, text, target, time.monotonic() + 55, scope, allow
+            str(uuid.uuid4()), op, text, target, time.monotonic() + 55, scope, allow, agent
         )
         self.emit("proposal", self.pending.display())
+        if agent.key != "codex":
+            return f"准备给{agent.name}提交任务。请在 Mac 核对后确认。"
         action = "创建" if op == "new" else "追加"
         dest = "独立只读任务" if op == "new" else safe(target.title, 12)
         if op == "queue":
@@ -569,6 +597,10 @@ class Tasks:
         if time.monotonic() >= p.deadline:
             return "确认已过期，没有发送。"
         req = p.key
+        if p.op == "new" and p.agent.key != "codex":
+            if p.agent != self.agent:
+                return "任务服务已变更，未发送。请重新核对。"
+            return await self.start_external(p)
         if p.op == "new":
             cfg = {
                 "ephemeral": False,
@@ -631,6 +663,15 @@ class Tasks:
         now = await self.fetch(p.target.id)
         if not now or now.turn != p.target.turn or now.route != p.op:
             return "原任务已结束或换了轮次，未发送，也没有新建任务。"
+        if p.op == "acp_queue":
+            if self.connectors.get(now.id) != p.agent or now.id not in self.after:
+                return "会话已变更，未发送。"
+            q = self.after[now.id]
+            if q.full():
+                return "这个任务有一条补充正在排队。请等它处理完。"
+            q.put_nowait(p.text)
+            self._focus(now)
+            return f"已排入 {now.provider} 当前会话，等待上一轮结束。"
         if p.op == "steer":
             ack = await self.client.rpc(
                 "turn/steer",
@@ -659,7 +700,97 @@ class Tasks:
             return "已排进原任务队列，等待它处理。没有打断当前轮。"
         raise BridgeError("没有发送任何请求。")
 
-    async def handle(self, action: Intent, channel="voice", explicit=None):
+    async def start_external(self, p):
+        connector = self.acp_factory(p.agent)
+        try:
+            await connector.open()
+            if time.monotonic() >= p.deadline:
+                return "连接耗时过长，确认已过期，未提交。"
+            tid = "acp_" + uuid.uuid4().hex
+            job = Task(
+                tid,
+                narration(p.text, 34, short=True) or "独立任务",
+                "active",
+                uuid.uuid4().hex,
+                updated=time.time(),
+                managed=True,
+                provider=p.agent.name,
+                transport="acp",
+                project="ACP",
+            )
+            self.external[tid] = job
+            self.connectors[tid] = p.agent
+            self.after[tid] = asyncio.Queue(maxsize=1)
+            self.snapshot = [job] + self.snapshot
+            self._focus(job)
+            self.publish()
+            runner = asyncio.create_task(self._external_runner(job, connector, p.text))
+            self.runners[tid] = runner
+            self.acp_clients[tid] = connector
+            connector = None
+            return f"已建立 {p.agent.name} 会话，等待任务结果。"
+        finally:
+            if connector:
+                await connector.close()
+
+    async def _external_runner(self, job, connector, text):
+        tid = job.id
+        try:
+            while True:
+                parts = ""
+                final = ""
+
+                def chunk(value):
+                    nonlocal parts, final
+                    final = (final + value)[:12000]
+                    parts = (parts + value)[-3000:]
+                    job.note = narration(parts, 112) or job.note
+                    job.updated = time.time()
+                    self.dirty.set()
+
+                await connector.prompt(text, chunk)
+                if self.after[tid].empty():
+                    self.answers[tid] = final.strip() or "没有返回可见文字。"
+                    job.state = "completed"
+                    job.note = job.note or "已结束，没有可播报的文字。"
+                    break
+                text = self.after[tid].get_nowait()
+                job.note = "上一轮已结束，正在处理补充要求。"
+                job.turn = uuid.uuid4().hex
+                job.updated = time.time()
+                self.dirty.set()
+        except asyncio.CancelledError:
+            job.state = "interrupted"
+            raise
+        except Exception:  # noqa: BLE001 - keep provider failures isolated
+            job.state = "failed"
+            job.note = "未收到正常的完成回执，未重发或转交其他服务。"
+        finally:
+            job.updated = time.time()
+            self.after.pop(tid, None)
+            self.dirty.set()
+            self.publish()
+            await connector.close()
+            self.acp_clients.pop(tid, None)
+            self.runners.pop(tid, None)
+
+    async def close(self):
+        self.forget_voice()
+        runners = list(self.runners.values())
+        for runner in runners:
+            runner.cancel()
+        if runners:
+            await asyncio.gather(*runners, return_exceptions=True)
+        if self.acp_clients:
+            await asyncio.gather(
+                *(a.close() for a in self.acp_clients.values()), return_exceptions=True
+            )
+        self.answers.clear()
+        self.acp_clients.clear()
+        self.runners.clear()
+        await self.client.close()
+
+    async def handle(self, action: Intent, channel="voice", explicit=None, *, expected_key=None):
         async with self.lock:
             self.expire()
             if action.op == "clarify":
@@ -672,6 +803,8 @@ class Tasks:
                 if not p:
                     return "没有待确认的请求。"
                 if channel == "voice":
+                    if expected_key is not None and p.key != expected_key:
+                        return "待确认目标已变化，请重新核对。"
                     if not p.voice_ok:
                         return "请在电脑上确认。"
                     label = "创建" if p.op == "new" else "追加"

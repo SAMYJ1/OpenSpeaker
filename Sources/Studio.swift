@@ -23,6 +23,11 @@ final class Studio: ObservableObject {
   @Published var cards: [CodexTask] = []
   @Published var proposal: Proposal?
   @Published var taskInfo = ""
+  @Published var working = false
+  @Published var settings = false
+  @Published var externalResult = ""
+  @Published var connections = Connections.read()
+  @Published var agentStatus = ""
   @Published var taskFailure = false
   @Published var focusID = ""
   @Published var updating = false
@@ -47,7 +52,8 @@ final class Studio: ObservableObject {
     case "connecting": return "已唤醒，连接 Codex"
     case "listening": return "请说话"
     case "waiting": return "等待回答"
-    case "speaking": return ["listening", "question", "later"].contains(overlap) ? "边说边听" : "正在回答"
+    case "speaking":
+      return ["listening", "question", "later", "live"].contains(overlap) ? "边说边听" : "正在回答"
     default: return "麦克风已关闭"
     }
   }
@@ -88,6 +94,18 @@ final class Studio: ObservableObject {
       self.submit(msg)
     }
   }
+  func apply(_ value: Connections) {
+    guard !busy, proposal == nil, !updating, value.validation == nil else { return }
+    connections = value
+    value.store()
+    taskInfo = "新任务将交给 " + value.label + "。已在跑的任务保持原服务。"
+    taskFailure = false
+  }
+  func probe(_ value: Connections) {
+    guard !busy, proposal == nil, !updating, value.validation == nil else { return }
+    agentStatus = "正在核验连接…"
+    submit(["cmd": "probe", "agent": value.launch])
+  }
   func reload() { submit(["cmd": "refresh"]) }
   func action(_ op: String, task: CodexTask? = nil, text: String = "") {
     var packet: [String: Any] = ["cmd": op, "text": text]
@@ -101,7 +119,10 @@ final class Studio: ObservableObject {
     guard item.key == proposal?.key else { return }
     submit(["cmd": yes ? "confirm" : "cancel", "key": item.key])
   }
-  private func submit(_ config: [String: Any]) {
+  private func submit(_ request: [String: Any]) {
+    var config = request
+    if config["agent"] == nil { config["agent"] = connections.launch }
+    if config["cmd"] as? String == "start" { config["dot"] = connections.call }
     if let p = child, p.isRunning {
       do {
         var data = try JSONSerialization.data(withJSONObject: config)
@@ -183,6 +204,14 @@ final class Studio: ObservableObject {
       let text = o["value"] as? String ?? ""
       switch k {
       case "speaker": speakerLabel = text
+      case "agentStatus": agentStatus = text
+      case "externalResult": externalResult = text
+      case "taskWorking": working = o["value"] as? Bool ?? false
+      case "handoff":
+        if text == "dot", !busy, phase == "off", connections.dot {
+          taskFailure = false
+          taskInfo = connections.openDot()
+        }
       case "overlap": overlap = text
       case "barge": interruptions = o["value"] as? Int ?? 0
       case "state":
@@ -221,6 +250,7 @@ final class Studio: ObservableObject {
           proposal = nil
         }
       case "taskError", "taskInfo":
+        if k == "taskError" && agentStatus == "正在核验连接…" { agentStatus = text }
         taskFailure = k == "taskError"
         taskInfo = text
       case "user", "assistant":
@@ -249,6 +279,7 @@ final class Studio: ObservableObject {
   }
   private func micDown() {
     phase = "off"
+    working = false
     busy = false
     peak = 0
     stopping = false
@@ -311,8 +342,8 @@ struct MainView: View {
       return "语音在本机合成 · 普通问答只发文字给 Codex"
     }
     return control
-      ? "GPT-Live 接收问答语音、插话文字与脱敏任务播报，含待确认预览"
-      : "GPT-Live 接收唤醒后的问答语音及插话文字"
+      ? "唤醒后持续发送语音给 GPT-Live · 含处理过的任务摘要和草稿预览"
+      : "唤醒后持续发送语音给 GPT-Live，至结束对话或超时"
   }
   var statusColor: Color { model.listening ? .blue : accent }
   var guide: String {
@@ -322,16 +353,25 @@ struct MainView: View {
     case "listening":
       if model.overlap == "paused" { return "已停播，继续听你说" }
       return model.seconds > 0 ? "可直接追问 · " + String(model.seconds) + " 秒后回到待机" : "连续说话时无需重复名字"
-    case "waiting": return model.speakerLabel.isEmpty ? "正在识别" : "正在准备回答"
+    case "waiting":
+      if model.working { return "正在核对任务 · 可以接着说" }
+      if voice == "codex" { return "GPT-Live 正在听 · 可继续说" }
+      return model.speakerLabel.isEmpty ? "正在识别" : "正在准备回答"
     case "speaking":
+      if voice == "codex" { return "回答时也可以直接说话 · 由 GPT-Live 判断何时停顿" }
       if model.overlap == "listening" { return "正在判断是否需要暂停" }
       if model.overlap == "question" { return "正在识别追问" }
       if model.overlap == "later" { return "正在听你的下一条问题" }
       if model.overlap == "keep" { return "正在继续回答" }
       if model.overlap == "queued" { return "已记下追问，这段说完后回答" }
       return duplex ? "允许自然插话 · 简短回应不会自动打断" : "请在回答播完后继续"
+    case "off" where model.settings: return "保存或取消右侧设置后，可以开始监听"
     case "checking", "preparing", "permission": return "仅使用已配对的 USB 输入和输出"
-    default: return control ? "本地唤醒 · 任务和问答使用同一种声音" : "本地唤醒 · 只进行语音问答"
+    default:
+      if voice == "codex" {
+        return control ? "本地唤醒 · GPT-Live 原生全双工 · 任务提交需确认" : "本地唤醒 · GPT-Live 原生全双工"
+      }
+      return control ? "本地唤醒 · 任务和问答使用同一种声音" : "本地唤醒 · 只进行语音问答"
     }
   }
   var body: some View {
@@ -382,7 +422,7 @@ struct MainView: View {
           } label: {
             Label(model.busy ? "关闭麦克风" : "开始监听", systemImage: model.busy ? "stop.fill" : "mic.fill")
               .frame(minWidth: 116)
-          }.disabled(model.stopping || (!model.busy && model.inputName.isEmpty))
+          }.disabled(model.settings || model.stopping || (!model.busy && model.inputName.isEmpty))
             .controlSize(.large).buttonStyle(.borderedProminent).tint(model.busy ? .red : accent)
         }.padding(.top, 5)
       }.frame(maxWidth: .infinity).padding(.vertical, 10)
@@ -435,11 +475,16 @@ struct MainView: View {
         }
       }.disabled(model.busy)
       HStack {
-        Toggle("识别任务口令", isOn: $control)
+        Toggle("管理任务", isOn: $control)
         Spacer()
         Toggle("读出进展摘要", isOn: $details).disabled(!control)
         Spacer()
-        Toggle("智能插话", isOn: $duplex).help("由本机语义模型实时判断。明确要求让出话头会先停播，简短回应会继续播放，追问也可以稍后回答。")
+        if voice == "codex" {
+          Label("原生全双工", systemImage: "waveform").foregroundStyle(accent)
+            .help("通话中双向传送音频，本地只消除回声和识别结束口令，打断由 GPT-Live 自主判断。")
+        } else {
+          Toggle("智能插话", isOn: $duplex).help("由本机语义模型实时判断。明确要求让出话头会先停播，简短回应会继续播放，追问也可以稍后回答。")
+        }
       }.disabled(model.busy).controlSize(.small)
       Label(speechNote, systemImage: voice == "melo" ? "desktopcomputer" : "waveform")
         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -448,9 +493,10 @@ struct MainView: View {
       HStack {
         Text("本次对话").font(.headline)
         if model.interruptions > 0 {
-          Text("打断 \(model.interruptions) 次").font(.caption).foregroundStyle(.secondary)
+          Text((voice == "codex" ? "重叠说话 " : "打断 ") + "\(model.interruptions) 次").font(.caption)
+            .foregroundStyle(.secondary)
         }
-        Text(control ? "任务提交需要确认" : "仅语音问答").font(.caption).foregroundStyle(.secondary)
+        Text(control ? model.connections.label : "仅语音问答").font(.caption).foregroundStyle(.secondary)
         Spacer()
         Button("清空") { model.history = [] }.disabled(model.history.isEmpty)
       }
@@ -529,7 +575,7 @@ class Delegate: NSObject, NSApplicationDelegate {
     if studio.cards.contains(where: { $0.managed && $0.running }) || studio.updating {
       let alert = NSAlert()
       alert.messageText = "仍有任务正在运行"
-      alert.informativeText = "退出可能会打断 OpenSpeaker 启动的工作。只关闭麦克风可以让这些任务继续。"
+      alert.informativeText = "退出可能会打断 OpenSpeaker 启动的工作及等待中的补充要求。只关闭麦克风可以让这些任务继续。"
       alert.addButton(withTitle: "保留任务")
       alert.addButton(withTitle: "仍然退出")
       if alert.runModal() == .alertFirstButtonReturn {

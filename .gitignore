@@ -26,3 +26,12 @@ local-settings*
 .swiftpm/
 .build/
 /assets/
+
+# Local terminal identities and generated device packages
+*.der
+*.crt
+*.p12
+*.cpio*
+Edge/runtime/
+Edge/pairing/
+Edge/Transport/Transport

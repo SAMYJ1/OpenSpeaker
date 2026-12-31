@@ -1,0 +1,32 @@
+{
+  "armhf": {
+    "name": "sherpa-onnx-v2.0.4-linux-arm-gnueabihf-shared.tar.bz2",
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-arm-gnueabihf-shared.tar.bz2",
+    "bytes": 55327430,
+    "sha256": "ee9d6eb4ed7c07992b03870181d41c7f488c6eef956810578c8746c8a464a8e8"
+  },
+  "gcc-12-base": {
+    "name": "gcc-12-base.deb",
+    "url": "https://deb.debian.org/debian/pool/main/g/gcc-12/gcc-12-base_12.2.0-14+deb12u1_armhf.deb",
+    "bytes": 37604,
+    "sha256": "aa50f90c440377b9219830ed3e658aedcb0a1c1bb47733eb05cf65545012f563"
+  },
+  "libc6": {
+    "name": "libc6.deb",
+    "url": "https://deb.debian.org/debian/pool/main/g/glibc/libc6_2.36-9+deb12u14_armhf.deb",
+    "bytes": 2146016,
+    "sha256": "758c68b92654747025b48476a45c315bf16df1321224abdd9be672bfd120be45"
+  },
+  "libstdc++6": {
+    "name": "libstdc++6.deb",
+    "url": "https://deb.debian.org/debian/pool/main/g/gcc-12/libstdc++6_12.2.0-14+deb12u1_armhf.deb",
+    "bytes": 519216,
+    "sha256": "66d53ddeb10a37f22e455611c2c515f9d444e523b55d873ff48bde47267963db"
+  },
+  "libgcc-s1": {
+    "name": "libgcc-s1.deb",
+    "url": "https://deb.debian.org/debian/pool/main/g/gcc-12/libgcc-s1_12.2.0-14+deb12u1_armhf.deb",
+    "bytes": 36464,
+    "sha256": "f58562bf01efd6112b914182147ee149e0d4c90869046e31844da8803669eeb3"
+  }
+}

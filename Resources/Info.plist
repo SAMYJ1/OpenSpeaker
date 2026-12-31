@@ -7,10 +7,10 @@
 <key>CFBundleExecutable</key><string>OpenSpeaker</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>OpenSpeaker.icns</string>
-<key>CFBundleShortVersionString</key><string>0.3.2</string>
-<key>CFBundleVersion</key><string>7</string>
+<key>CFBundleShortVersionString</key><string>0.4.0</string>
+<key>CFBundleVersion</key><string>8</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>
-<key>NSMicrophoneUsageDescription</key><string>USB 音箱在本地检测唤醒词和任务口令。GPT-Live 接收问答语音、插话文字及处理后的任务播报文字。本机语音模式下普通问答只发送文字。确认后才提交任务。</string>
+<key>NSMicrophoneUsageDescription</key><string>USB 音箱在本机检测唤醒词。GPT-Live 模式在唤醒后持续上传对话语音及处理后的任务播报，直到结束或超时。本机语音模式下普通问答只发送文字。确认后才提交任务。</string>
 </dict></plist>

@@ -46,7 +46,7 @@ PYTHONPATH="$root/Sources:$pkg" PYTHONNOUSERSITE=1 "$rt/bin/python3.13" -B Train
 cp -R "$assets/intent" "$res/assets/"
 swift Resources/Icon.swift "$d/OpenSpeaker.iconset"
 iconutil -c icns "$d/OpenSpeaker.iconset" -o "$res/OpenSpeaker.icns"
-swiftc -O -swift-version 5 -parse-as-library -import-objc-header Sources/USB.h Sources/Studio.swift Sources/TaskPanel.swift "$d/usb.o" -framework SwiftUI -framework AVFoundation -framework CoreAudio -o "$bin/OpenSpeaker"
+swiftc -O -swift-version 5 -parse-as-library -import-objc-header Sources/USB.h Sources/Studio.swift Sources/TaskPanel.swift Sources/Connections.swift "$d/usb.o" -framework SwiftUI -framework AVFoundation -framework CoreAudio -o "$bin/OpenSpeaker"
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"

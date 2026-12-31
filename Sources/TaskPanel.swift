@@ -8,6 +8,8 @@ struct CodexTask: Identifiable, Decodable {
   var turn: String
   var note: String
   var project: String
+  var provider: String
+  var transport: String
   var updated: String
   var running: Bool
   var managed: Bool
@@ -20,10 +22,12 @@ struct Proposal: Decodable {
   let text: String
   let title: String
   let voiceOK: Bool
+  let provider: String
+  let external: Bool
   var action: String {
     switch operation {
     case "new": return "确认创建"
-    case "queue": return "确认排队"
+    case "queue", "acp_queue": return "确认排队"
     default: return "确认追加"
     }
   }
@@ -34,16 +38,39 @@ struct TaskPanel: View {
   @State private var selected: CodexTask?
   @State private var draft = ""
   @State private var recent = false
+
   private let tone = Color(red: 0.01, green: 0.48, blue: 0.44)
   var active: Int { studio.cards.filter { $0.running }.count }
   var rows: [CodexTask] { studio.cards.filter { recent || $0.running } }
+  @ViewBuilder
   var body: some View {
+    if studio.settings {
+      ConnectionsView(studio: studio).background(Color.primary.opacity(0.025))
+    } else if !studio.externalResult.isEmpty {
+      VStack(alignment: .leading, spacing: 14) {
+        HStack {
+          Label("Agent 最新回复", systemImage: "text.bubble").font(.headline)
+          Spacer()
+          Button("返回任务") { studio.externalResult = "" }.keyboardShortcut(.cancelAction)
+        }
+        ScrollView {
+          Text(verbatim: studio.externalResult).textSelection(.enabled)
+            .font(.body).lineSpacing(4).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        Text("只在本次运行中保留，最多显示 12,000 字。").font(.caption).foregroundStyle(.secondary)
+      }.padding(20).frame(minWidth: 355, idealWidth: 397, maxWidth: 565)
+    } else {
+      listView
+    }
+  }
+
+  var listView: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack {
         Image(systemName: "rectangle.stack").foregroundStyle(tone)
-        Text("Codex 任务").font(.title3.weight(.semibold))
+        Text("Agent 任务").font(.title3.weight(.semibold))
         Spacer()
-        if studio.updating { ProgressView().controlSize(.small) }
+        if studio.updating || studio.working { ProgressView().controlSize(.small) }
         Button {
           studio.action("forget")
         } label: {
@@ -56,6 +83,23 @@ struct TaskPanel: View {
         }
         .disabled(studio.updating)
       }
+      HStack(spacing: 9) {
+        VStack(alignment: .leading, spacing: 3) {
+          Text("新任务 · " + studio.connections.label).font(.callout.weight(.semibold)).lineLimit(1)
+          Text(studio.connections.dot ? "联系 Dot · " + studio.connections.contact : "Dot 语音入口已关")
+            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        }
+        Spacer()
+        Button {
+          studio.agentStatus = ""
+          studio.settings = true
+        } label: {
+          Label("配置", systemImage: "slider.horizontal.3")
+        }
+        .help("选择 Codex、Antigravity 或自定义 ACP，设置 Dot 通话入口。请先停止监听。")
+        .disabled(studio.busy || studio.updating || studio.proposal != nil || selected != nil)
+      }.padding(11).background(tone.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+
       Picker("范围", selection: $recent) {
         Text("进行中 · \(active)").tag(false)
         Text("最近任务").tag(true)
@@ -75,7 +119,7 @@ struct TaskPanel: View {
             if rows.isEmpty {
               VStack(alignment: .leading, spacing: 10) {
                 Label(
-                  studio.refreshed ? "当前列表没有任务" : "查看这台 Mac 上的 Codex 任务",
+                  studio.refreshed ? "当前列表没有任务" : "查看这台 Mac 上的任务",
                   systemImage: "list.bullet.rectangle"
                 ).font(.headline)
                 Text(studio.refreshed ? "可以切换到最近任务，或在下方新建。" : "点刷新，或直接说「现在有哪些任务在跑？」").font(.callout)
@@ -101,7 +145,8 @@ struct TaskPanel: View {
                 }
                 Text(
                   [
-                    t.managed ? "本应用执行" : (t.project.isEmpty ? "其他 Codex 会话" : t.project),
+                    t.managed
+                      ? t.provider + " · 本应用执行" : (t.project.isEmpty ? "其他 Codex 会话" : t.project),
                     t.updated,
                   ].filter { !$0.isEmpty }.joined(separator: " · ")
                 ).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -111,6 +156,9 @@ struct TaskPanel: View {
                 }
                 HStack {
                   Button("查看进展") { studio.action("status", task: t) }.disabled(studio.updating)
+                  if t.transport == "acp" && t.status == "已完成" {
+                    Button("查看回复") { studio.action("result", task: t) }.disabled(studio.updating)
+                  }
                   if !t.route.isEmpty {
                     Button(t.route == "steer" ? "追加要求" : "排队补充") {
                       selected = t
@@ -136,14 +184,19 @@ struct TaskPanel: View {
       Divider()
       if let p = studio.proposal {
         VStack(alignment: .leading, spacing: 7) {
-          Label(p.title, systemImage: "checkmark.shield").font(.headline).lineLimit(2)
+          Label(p.provider + " · " + p.title, systemImage: "checkmark.shield").font(.headline)
+            .lineLimit(2)
           ScrollView {
             Text(p.text).font(.body).textSelection(.enabled).frame(
               maxWidth: .infinity, alignment: .leading)
           }.frame(maxHeight: 76)
           Text(
-            p.operation == "queue"
-              ? "发到原线程的等待队列。后续执行会沿用该线程的权限。" : (p.voiceOK ? "可说「\(p.action)」或「取消」" : "确认后提交给 Codex")
+            p.external
+              ? (p.operation == "acp_queue"
+                ? "在同一 ACP 会话排队，退出应用将丢弃还未提交的补充。" : "内容将发送给所选的第三方服务，使用其账号与额度。")
+              : p.operation == "queue"
+                ? "发到原线程的等待队列。后续执行会沿用该线程的权限。"
+                : (p.voiceOK ? "可说「\(p.action)」或「取消」" : "确认后提交给 Codex")
           ).font(.caption).foregroundStyle(.secondary)
           HStack {
             Button("取消") {
@@ -160,7 +213,7 @@ struct TaskPanel: View {
         }.padding(12).background(tone.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
       } else {
         HStack {
-          Text(selected?.title ?? "新建独立任务").font(.headline).lineLimit(1)
+          Text(selected?.title ?? "新建 · " + studio.connections.label).font(.headline).lineLimit(1)
           Spacer()
           if selected != nil { Button("改为新建") { selected = nil }.controlSize(.small) }
         }
@@ -169,7 +222,8 @@ struct TaskPanel: View {
         HStack {
           Text(
             selected == nil
-              ? "独立只读线程 · 不修改文件" : selected?.route == "queue" ? "排入原任务 · 不打断当前轮" : "追加到当前执行轮"
+              ? (studio.connections.kind == "codex" ? "独立只读线程 · 不修改文件" : "第三方 Agent · 需在 Mac 确认")
+              : selected?.route == "steer" ? "追加到当前执行轮" : "排入原任务 · 不打断当前轮"
           ).font(.caption).foregroundStyle(.secondary)
           Spacer()
           Button("核对并提交") {
