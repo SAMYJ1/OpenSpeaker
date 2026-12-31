@@ -63,6 +63,54 @@ class TestSpeech(unittest.IsolatedAsyncioTestCase):
         await r.close()
         self.instance.close.assert_awaited_once()
 
+    async def test_number_or_spoken_title_with_a_natural_lead_in(self):
+        self.task.ordered.append(("bb", "turn2"))
+        self.task.snapshot = [
+            Task("aa", "天文笔记", "active", "turn"),
+            Task("bb", "旅行清单", "active", "turn2"),
+        ]
+        self.task.fetch.side_effect = lambda tid: next(t for t in self.task.snapshot if t.id == tid)
+        r = self.router()
+        await r.connect()
+        r.task_audio = True
+        for phrase, target in (
+            ("把前面这段放到一边，我只想听第二项的结果", "bb"),
+            ("等你这段讲完了再帮我看看第一项的情况", "aa"),
+            ("我更关心第二个", "bb"),
+            ("先让我说完，天文笔记到哪一步了", "aa"),
+        ):
+            r.submit_overlap(Overheard("now", phrase))
+            await r.dispatch
+            self.assertEqual(self.task.last_focus[0], target)
+            self.assertEqual(self.task.fetch.await_args.args[0], target)
+        self.assertFalse(self.task.client.actions)
+        self.assertTrue(self.instance.mic.queue.empty())
+        await r.close()
+
+    async def test_mixed_task_names_and_numbers_clarify(self):
+        self.task.ordered.append(("bb", "turn2"))
+        self.task.snapshot = [
+            Task("aa", "天文笔记", "active", "turn"),
+            Task("bb", "旅行清单", "active", "turn2"),
+        ]
+        r = self.router()
+        r.task_audio = True
+        for phrase in ("第一个，不对，第二个任务怎么样了", "第二个天文笔记任务的进展"):
+            await r._answer(b"", phrase)
+            self.assertIn("不止一个", self.instance.narrate.await_args.args[0])
+        self.task.fetch.assert_not_awaited()
+        self.assertFalse(self.task.client.actions)
+        await r.close()
+
+    async def test_task_discussion_does_not_capture_a_new_subject(self):
+        r = self.router()
+        r.task_audio = True
+        self.rec.decode.return_value = "第一个苹果怎么样"
+        await r._answer(bytes(640))
+        self.task.fetch.assert_not_awaited()
+        self.assertEqual(self.instance.mic.queue.qsize(), 1)
+        await r.close()
+
     async def test_interrupted_question_sent_once_as_text(self):
         r = self.router()
         self.instance.ask_overlap = AsyncMock()

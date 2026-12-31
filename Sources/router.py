@@ -9,7 +9,7 @@ from collections import deque
 
 from narration import voice_safe
 from session import BridgeError, Live
-from task_intent import intent, task_followup
+from task_intent import READS, intent, listed_reference, task_followup
 from text_chat import TextChat
 
 
@@ -165,7 +165,7 @@ class RoutedVoice:
     def read_query(self, text):
         action = intent(text, False)
         if action:
-            if action.op not in ("status", "list", "summary", "recent"):
+            if action.op not in READS:
                 return None
             return action
         return task_followup(text, bool(self.tasks.ordered or self.tasks.last_focus))
@@ -179,7 +179,7 @@ class RoutedVoice:
             self.remote_wait = False
             if self.done:
                 return
-            if request.op not in ("list", "summary", "status", "recent"):
+            if request.op not in READS:
                 return
             answer = await self.tasks.handle(request)
             if not self.done:
@@ -266,6 +266,13 @@ class RoutedVoice:
             action = intent(text, self.tasks.pending is not None) if self.controls else None
             if self.controls and not action and not self.tasks.draft and not self.tasks.pending:
                 action = self.read_query(text)
+            if (
+                self.controls
+                and self.task_audio
+                and not self.tasks.draft
+                and not self.tasks.pending
+            ):
+                action = listed_reference(text, self.tasks.ordered, self.tasks.snapshot, action)
             if not text or not any(char.isalnum() for char in text):
                 self.signal("resumed", "")
                 return
@@ -282,11 +289,7 @@ class RoutedVoice:
                 if self.done:
                     return
                 try:
-                    if (
-                        action
-                        and not self.tasks.draft
-                        and action.op in ("status", "list", "recent", "summary")
-                    ):
+                    if action and not self.tasks.draft and action.op in READS:
                         reply = await self.tasks.handle(action)
                     else:
                         reply = await self.tasks.spoken(text)

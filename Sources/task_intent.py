@@ -232,3 +232,51 @@ def task_followup(text, has_reference):
     ):
         return Intent("status")
     return None
+
+
+READS = frozenset({"status", "list", "summary", "recent", "clarify"})
+
+
+def listed_reference(text, ordered, rows, action):
+    """Resolve local references during a discussion of tasks, for reads only."""
+    if not ordered or (action and action.op not in ("status", "list")):
+        return action
+
+    def canonical(value):
+        return "".join(ch for ch in unicodedata.normalize("NFKC", value).casefold() if ch.isalnum())
+
+    spoken = canonical(text)
+    by_id = {row.id: row for row in rows}
+    choices = set()
+    for index, (tid, _) in enumerate(ordered, 1):
+        if tid not in by_id:
+            continue
+        title = by_id[tid].title
+        if not title or title == "未命名任务":
+            continue
+        # Also recognize the shortened title actually heard over the speaker.
+        for cut in (len(title), 17, 14):
+            reference = canonical(title[:cut])
+            if len(reference) >= 4 and reference in spoken:
+                choices.add(index)
+                break
+    for match in NUMBER.finditer(spoken):
+        core = match.group()
+        if not core.endswith(("个", "条", "项", "号")):
+            continue
+        tail = spoken[match.end() :]
+        if (
+            not action
+            and tail
+            and core.endswith("个")
+            and not tail.startswith(("的", "呢", "任务"))
+        ):
+            continue
+        choices.add(number(core))
+    if action and action.number:
+        choices.add(action.number)
+    if len(choices) > 1:
+        return Intent("clarify")
+    if choices:
+        return Intent("status", number=choices.pop())
+    return action

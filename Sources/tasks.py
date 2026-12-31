@@ -662,6 +662,8 @@ class Tasks:
     async def handle(self, action: Intent, channel="voice", explicit=None):
         async with self.lock:
             self.expire()
+            if action.op == "clarify":
+                return "听到了不止一个任务。请只说你想查的那个编号。"
             if action.op == "cancel":
                 self.cancel()
                 return "已取消待确认的操作。"
