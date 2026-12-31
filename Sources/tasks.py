@@ -796,6 +796,10 @@ class Tasks:
             if action.op == "clarify":
                 return "听到了不止一个任务。请只说你想查的那个编号。"
             if action.op == "cancel":
+                if expected_key is not None and (
+                    not self.pending or self.pending.key != expected_key
+                ):
+                    return "待确认目标已变化，未取消新请求。"
                 self.cancel()
                 return "已取消待确认的操作。"
             if action.op.startswith("confirm"):

@@ -270,8 +270,34 @@ class Hub:
                 cmd,
                 msg.get("key", "") if cmd == "confirm" else str(msg.get("text", ""))[:610],
             )
-            result = await self.tasks.handle(action, "screen", explicit)
+            # Bind the receipt before the asynchronous check. Do not send
+            # arbitrary UI activity (especially typed requests) to a voice peer.
+            engine = self.engine
+            current = self.tasks.pending
+            key = msg.get("key") if cmd in ("cancel", "confirm") else None
+            peer = None
+            if (
+                key
+                and current
+                and current.key == key
+                and current.scope == "voice"
+                and engine
+                and engine.native
+                and not engine.ended
+            ):
+                peer = engine.live
+            result = await self.tasks.handle(action, "screen", explicit, expected_key=key)
             self.send("taskInfo", result)
+            if (
+                peer
+                and self.engine is engine
+                and engine.live is peer
+                and peer.active
+                and not engine.ended
+                and not self.stop.is_set()
+                and not self.shutting_down
+            ):
+                await peer.channel_tasks.screen_result(key, result)
         except (OSError, TimeoutError, BridgeError, ValueError) as exc:
             self.send(
                 "taskError",

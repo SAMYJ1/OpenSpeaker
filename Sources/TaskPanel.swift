@@ -112,6 +112,9 @@ struct TaskPanel: View {
         Text(studio.taskInfo).font(.callout).foregroundStyle(
           studio.taskFailure ? Color.red : Color.secondary
         ).lineLimit(3).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+          .accessibilityElement(children: .ignore)
+          .accessibilityLabel("面板消息，" + studio.taskInfo)
+          .id(studio.taskInfo)
       }
       ScrollViewReader { proxy in
         ScrollView {

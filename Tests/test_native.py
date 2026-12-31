@@ -1,12 +1,14 @@
 """No microphone, external client or user account required."""
 
 import asyncio
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from bridge import Engine
 from handoff import Handoff
+from hub import Hub
 from live_tasks import NativeVoice, TaskChannel
 from session import BridgeError, VoiceTrack
 from task_intent import Intent
@@ -193,6 +195,113 @@ class NativeTaskRouting(unittest.IsolatedAsyncioTestCase):
         self.clock += 1
         self.link.output()
         self.clock += 1
+
+    def hub(self):
+        hub = Hub("/unused", emit=lambda *a: self.notes.append(a))
+        hub.tasks = self.t
+        hub.engine = SimpleNamespace(
+            live=SimpleNamespace(active=True, channel_tasks=self.link), native=True, ended=False
+        )
+        return hub
+
+    async def test_screen_result_reaches_only_the_original_voice_proposal(self):
+        hub = self.hub()
+        await self.hear("新建任务，写一份周末计划")
+        action = {"cmd": "confirm", "key": self.t.pending.key}
+        self.receipt.reset_mock()
+        await hub.screen(action)
+        await hub.screen(action)
+        self.receipt.assert_awaited_once()
+        said = self.receipt.await_args.args[0]
+        self.assertIn("已创建", said)
+        self.assertNotIn("周末计划", said)
+        self.assertNotIn(action["key"], said)
+        self.assertFalse(self.link.prompt)
+        self.assertEqual([n for n, _ in self.t.client.actions].count("turn/start"), 1)
+
+    async def test_screen_only_task_never_reaches_gpt_live(self):
+        hub = self.hub()
+        self.t.propose("new", "来自面板的私密草稿", scope="screen")
+        await hub.screen({"cmd": "confirm", "key": self.t.pending.key})
+        self.receipt.assert_not_awaited()
+
+    async def test_an_unfinished_draft_can_only_supply_a_constant_context_hint(self):
+        messages = []
+        v = NativeVoice(SimpleNamespace(handler=None), Mock(), Mock(), self.t)
+        v.active = True
+        v.channel = SimpleNamespace(readyState="open", send=messages.append)
+        try:
+            v.channel_tasks.input(True, False)
+            turn = {"id": "u", "role": "user", "transcript": " 新"}
+            v.transport_event({"type": "turn.created", "turn": turn})
+            for piece in ("建", "任务", "保密内容", "确认创建"):
+                v.transport_event({"type": "turn.delta", "turn_id": "u", "delta": piece})
+            self.assertEqual(len(messages), 1)
+            hint = json.loads(messages[0])
+            self.assertEqual(hint["type"], "session.context.append")
+            self.assertEqual(hint["channel"], "commentary")
+            self.assertNotIn("保密内容", str(hint))
+            self.assertNotIn("确认创建", str(hint))
+            self.assertFalse(self.t.pending)
+            self.assertFalse(self.t.client.actions)
+            self.assertTrue(v.channel_tasks.queue.empty())
+        finally:
+            await v.close()
+
+    async def test_no_partial_hint_for_assistant_stale_or_disabled_turns(self):
+        for controls in (True, False):
+            messages = []
+            v = NativeVoice(SimpleNamespace(handler=None), Mock(), Mock(), self.t, controls)
+            v.active = True
+            v.channel = SimpleNamespace(readyState="open", send=messages.append)
+            try:
+                v.channel_tasks.input(True, False)
+                for uid, role, start in (
+                    ("a", "assistant", "新建任务"),
+                    ("u", "user", "怎么"),
+                ):
+                    turn = {"id": uid, "role": role, "transcript": start}
+                    v.transport_event({"type": "turn.created", "turn": turn})
+                    v.transport_event({"type": "turn.delta", "turn_id": uid, "delta": "新建任务"})
+                v.transport_event({"type": "turn.delta", "turn_id": "old", "delta": "新建任务"})
+                if not controls:
+                    turn = {"id": "u2", "role": "user", "transcript": "新建任务"}
+                    v.transport_event({"type": "turn.created", "turn": turn})
+                self.assertFalse(messages)
+                self.assertFalse(self.t.client.actions)
+            finally:
+                await v.close()
+
+    async def test_late_screen_receipt_not_replayed_after_wake(self):
+        hub = self.hub()
+        await self.hear("新建任务，生成周末活动清单")
+        self.receipt.reset_mock()
+        other = Mock()
+
+        async def switch():
+            hub.engine.live = other
+
+        self.t.client.check.side_effect = switch
+        await hub.screen({"cmd": "confirm", "key": self.t.pending.key})
+        self.receipt.assert_not_awaited()
+        self.assertFalse(other.mock_calls)
+
+    async def test_cancel_mirrors_to_voice_without_sending_draft_or_performing_work(self):
+        hub = self.hub()
+        await self.hear("新建任务，生成活动安排")
+        self.receipt.reset_mock()
+        await hub.screen({"cmd": "cancel", "key": self.t.pending.key})
+        self.receipt.assert_awaited_once()
+        self.assertIn("取消", self.receipt.await_args.args[0])
+        self.assertFalse(self.t.client.actions)
+
+    async def test_a_stale_panel_cannot_cancel_a_fresh_draft(self):
+        self.t.propose("new", "第一份")
+        old = self.t.pending.key
+        self.t.propose("new", "第二份")
+        msg = await self.t.handle(Intent("cancel"), "screen", expected_key=old)
+        self.assertIn("变化", msg)
+        self.assertEqual(self.t.pending.text, "第二份")
 
     async def test_close_and_ordinary_questions_do_not_modify(self):
         await self.hear("帮我看看今天的日期")
