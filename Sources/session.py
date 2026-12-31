@@ -127,15 +127,23 @@ class VoiceTrack(AudioStreamTrack):
         self.seq = 0
         self.paused = True
         self.frames_sent = 0
+        self.quiet_tail = 0
 
-    def push(self, pcm):
+    def push(self, pcm, *, quiet=False):
         if len(pcm) != 640:
             raise BridgeError("传入音频格式错误。")
         if self.queue.full():
             raise BridgeError("连接过慢，本次语音已丢弃。请稍后重试。")
+        # Limit the counter to the current queue. Only an explicit negative
+        # VAD result *and* a very low peak qualify as disposable quiet time.
+        if quiet and max(map(abs, memoryview(pcm).cast("h"))) <= 256:
+            self.quiet_tail = min(self.queue.qsize(), self.quiet_tail) + 1
+        else:
+            self.quiet_tail = 0
         self.queue.put_nowait(pcm)
 
     def clear(self):
+        self.quiet_tail = 0
         while not self.queue.empty():
             self.queue.get_nowait()
 
@@ -148,6 +156,16 @@ class VoiceTrack(AudioStreamTrack):
         if self.paused or self.queue.empty():
             pcm = bytes(640)
         else:
+            # A wake and question in a single breath can queue seconds of
+            # speech during WebRTC setup. At equal capture and transmit rates
+            # that lag would persist for every later interruption. Catch up
+            # only when the entire backlog is at least 240 ms of quiet. Keep
+            # recent samples and the normal, continuous RTP clock.
+            pending = self.queue.qsize()
+            if pending >= 12 and self.quiet_tail >= pending:
+                for _ in range(pending - 3):
+                    self.queue.get_nowait()
+                self.quiet_tail = 3
             pcm = self.queue.get_nowait()
             self.frames_sent += 1
         f = av.AudioFrame(format="s16", layout="mono", samples=320)

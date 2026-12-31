@@ -76,6 +76,53 @@ class Stream(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.live.mic.queue.get_nowait(), b"\x02" * 640)
         self.assertFalse(self.channel.origin)
 
+    async def test_joined_wake_catches_up_only_after_queued_speech_has_played(self):
+        mic = self.live.mic
+        self.live.active = False
+        self.det.flags = VOICE
+        words = [bytes([i + 1, 0]) * 320 for i in range(120)]
+        for frame in words:
+            self.e.frame(frame)
+        self.live.active = True
+        mic.paused = False
+        self.det.flags = 0
+        for frame in words:
+            self.e.frame(bytes(640))
+            mic.clock = None  # advance one simulated hardware tick
+            result = await mic.recv()
+            self.assertEqual(bytes(result.planes[0])[:640], frame)
+        self.e.frame(bytes(640))
+        mic.clock = None
+        await mic.recv()
+        self.assertLessEqual(mic.queue.qsize(), 2)
+        self.assertEqual(mic.seq, 121 * 320)
+        self.assertEqual(mic.frames_sent, 121)
+        self.det.flags = VOICE
+        fresh = b"\x12\x15" * 320
+        self.e.frame(fresh)
+        for _ in range(3):
+            mic.clock = None
+            result = await mic.recv()
+            if bytes(result.planes[0])[:640] == fresh:
+                break
+        else:
+            self.fail("next speech is still behind connection setup")
+
+    async def test_dont_shorten_missed_voice_or_quiet_short_breaks(self):
+        mic = self.live.mic
+        mic.paused = False
+        self.det.flags = 0
+        for frame in [b"\x01\x07" * 320, *[bytes(640)] * 40]:
+            self.e.frame(frame)
+        first = await mic.recv()
+        self.assertEqual(bytes(first.planes[0])[:640], b"\x01\x07" * 320)
+        mic.clear()
+        for _ in range(9):
+            self.e.frame(bytes(640))
+        mic.clock = None
+        await mic.recv()
+        self.assertEqual(mic.queue.qsize(), 8)
+
     async def test_explicit_local_end_or_native_still_wins(self):
         for flag in (END, NATIVE):
             self.e.ended = False
@@ -170,6 +217,35 @@ class NativeTaskRouting(unittest.IsolatedAsyncioTestCase):
         self.t.fetch.assert_awaited_once_with("one")
         self.assertFalse(self.t.client.actions)
 
+    async def test_delegation_cannot_act_or_block_an_ordinary_question(self):
+        # GPT-Live may request a handoff for a general knowledge question.
+        # Neither the handoff nor partial transcripts authorize a task.
+        self.link.input(True, False)
+        message = {"type": "delegation.created", "item": {"text": "确认创建"}}
+        turn = {"role": "user", "id": "general"}
+        self.link.packet({"type": "turn.created", "turn": turn})
+        self.link.packet(message)
+        await self.link.nudge
+        self.link.packet(message)
+        await self.link.nudge
+        self.receipt.assert_awaited_once()
+        self.assertIn("直接回答", self.receipt.await_args.args[0])
+        self.assertNotIn("确认创建", self.receipt.await_args.args[0])
+        self.link.packet({"type": "turn.done", "turn": {**turn, "transcript": "讲讲篮球规则"}})
+        await self.link.worker
+        self.assertFalse(self.t.client.actions)
+        self.assertIsNone(self.t.pending)
+        self.receipt.assert_awaited_once()
+
+    async def test_delegation_after_a_new_turn_does_not_interrupt_it(self):
+        self.link.input(True, False)
+        turn = {"role": "user", "id": "old"}
+        self.link.packet({"type": "turn.created", "turn": turn})
+        self.link.packet({"type": "delegation.created"})
+        self.link.packet({"type": "turn.created", "turn": {**turn, "id": "latest"}})
+        await asyncio.gather(self.link.nudge, return_exceptions=True)
+        self.receipt.assert_not_awaited()
+
     async def test_no_acoustic_source_no_command(self):
         await self.hear("新建任务，写三条建议", origin=False)
         self.assertIsNone(self.t.pending)
@@ -188,6 +264,30 @@ class NativeTaskRouting(unittest.IsolatedAsyncioTestCase):
         await self.hear("确认创建")
         await self.hear("确认创建")
         self.assertEqual([name for name, _ in self.t.client.actions].count("turn/start"), 1)
+
+    async def test_mandarin_homophones_only_help_prepare_an_explicit_draft(self):
+        for text in (
+            "不要心减一个任务，整理清单",
+            "我在想心减一个任务",
+            "怎么心减一个任务",
+            "新建一个任务的进度怎么样了",
+            "新建任务是什么意思",
+            "心减一个任务的进度怎么样了",
+        ):
+            await self.hear(text)
+            self.assertIsNone(self.t.pending, text)
+        await self.hear("请心减一个任务:整理拍摄清单")
+        self.assertIsNotNone(self.t.pending)
+        self.assertEqual(self.t.pending.text, "整理拍摄清单")
+        self.playback()
+        await self.hear("却认创建")
+        self.assertFalse(self.t.client.actions)
+        self.assertIsNotNone(self.t.pending)
+        await self.hear("取消")
+        self.assertIsNone(self.t.pending)
+        await self.hear("请心减一个任务写七十条海边摄影建议,每条写三句")
+        self.assertEqual(self.t.pending.text, "写七十条海边摄影建议,每条写三句")
+        self.assertFalse(self.t.client.actions)
 
     async def test_replaced_confirmation_fails_under_lock(self):
         self.t.propose("new", "初始草稿")

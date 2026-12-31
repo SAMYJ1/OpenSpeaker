@@ -348,11 +348,12 @@ class Engine:
             return
         if self.buffer:
             for frame in self.buffer:
-                self.live.mic.push(frame)
+                # The setup buffer holds only post-wake, non-voiced frames.
+                self.live.mic.push(frame, quiet=True)
             self.buffer.clear()
         # Always deliver both talkers' time, even during a slow task lookup
         # or assistant playback. The model owns interruption decisions.
-        self.live.mic.push(pcm)
+        self.live.mic.push(pcm, quiet=not voice)
 
     def frame(self, pcm):
         if len(pcm) != 640:

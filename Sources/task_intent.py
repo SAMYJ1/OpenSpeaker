@@ -4,6 +4,8 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+from pypinyin import lazy_pinyin
+
 
 @dataclass(frozen=True)
 class Intent:
@@ -106,6 +108,19 @@ def intent(text, pending=False):
     ):
         return None
     lead = r"^(?:(?:请|另外|再|开始|单独|单独再|另外再|在|用|让|交给|让你|帮我|需要你|给我|一个|[Cc]odex|[Cc]ode ?[Xx]|[Cc]ode|代码助手)[\s，,、]*)*"
+    # Mandarin transcription can substitute homophones for the opening verb.
+    # Repair only the leading verb of a draft with a task classifier or
+    # explicit punctuation. Speech transcripts often omit the comma.
+    # No phonetic matching for confirmations, targets, negations or the body.
+    if (
+        s[:2] != "新建"
+        and re.match(
+            r"^[\u3400-\u9fff]{2}(?:(?:一|1)(?:个|条|项)任务|(?:个|条|项)?任务(?:[,:。\s]|$))",
+            s,
+        )
+        and lazy_pinyin(s[:2]) == ["xin", "jian"]
+    ):
+        s = "新建" + s[2:]
     new = re.match(
         lead
         + r"(?:新建|建立|新开|新增|创建|发起|开|新创建|启动|安排|开设|新加)(?:一下)?(?:一|1)?(?:个|条|项|份)?(?:新的?|独立的?)?(?:\s*[Cc]odex\s*)?(?:开发|测试|代码)?任务(?:给[Cc]odex)?(?:[,:，。 ]*(?:内容是|要求是|内容为|叫做|名为|请它|让它|让他|是|如下))?[,:，。\s]*",
@@ -113,6 +128,12 @@ def intent(text, pending=False):
     )
     if new:
         body = s[new.end() :].lstrip(" ,，、:：。")
+        if re.fullmatch(
+            r"的?(?:进度|进展|状态|结果)(?:怎么样了?|如何了?|到哪了?|呢|是什么)?", body
+        ):
+            return Intent("status")
+        if re.fullmatch(r"(?:是什么|什么)(?:意思|含义|功能)?", body):
+            return None
         if body in ("怎么做", "怎么弄", "有什么用", "要多少钱", "可以吗"):
             return None
         return Intent("new", body)
