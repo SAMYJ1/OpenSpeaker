@@ -419,6 +419,9 @@ class Live:
     def transport_event(self, data):
         """Implemented by the active voice protocol. Audio is always passed through."""
 
+    def before_audio(self):
+        """Send optional per-wake state only after the data channel opens."""
+
     async def connect(self):
         self.client.handler = self.event
         self.tid = await ephemeral(self.client, self.rules)
@@ -473,6 +476,7 @@ class Live:
         await self.peer.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="answer"))
         await asyncio.wait_for(self.ready.wait(), 10)
         if not self.done:
+            self.before_audio()
             self.active = True
             self.mic.paused = False
             self.signal("ready", "")

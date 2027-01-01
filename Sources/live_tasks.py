@@ -11,14 +11,17 @@ from collections import deque
 from dataclasses import dataclass
 
 from aiortc.exceptions import InvalidStateError
+from call_state import end_requested
+from desktop_relay import desktop_request
 from handoff import canonical
 from narration import voice_safe
 from session import BridgeError, Live
 from task_intent import READS, intent, listed_reference, task_followup
-from wakeword import DEFAULT_STOP, STOCK_WAKE
+from wakeword import STOCK_WAKE
 
 CONVERSATION = (
     "你是 OpenSpeaker 的中文全双工语音助手。自然简短对话，记住本次交流的上下文。\n"
+    "对方明确要求挂断时由本机立即结束通话，不要再出声或宣称已完成操作。\n"
     "Backchannel policy\n对方还在说时安静听。不要重复答案、抢答或主动发起话题。\n"
     "Interruption policy\n听说同时进行。根据意思、语调和上下文判断。"
     "对方只是附和或希望你先说完时，继续原回答。听出对方要接话就立刻让出话头，"
@@ -43,8 +46,8 @@ ANSWER_DIRECTLY = (
 
 
 def _context_hint(message):
-    # This Codex V3 stream supports session.context.append. Only use fixed
-    # guidance. No transcript, task identifiers or results go through hints.
+    # V3 commentary doesn't create a spoken user turn. Task guidance is
+    # fixed. Only Home can also supply a bounded, passive conversation recap.
     return json.dumps(
         {
             "type": "session.context.append",
@@ -64,6 +67,11 @@ CHECKING = (
     "收到新的管家回执之前，不判断任务是否已提交、是否已完成或有没有结果。"
 )
 QUERY_CONTEXT = _context_hint(CHECKING)
+DESKTOP_CONTEXT = _context_hint(
+    "用户明确叫桌面助手、要求使用插件或 Computer Use 时，本机会把要求送到已绑定的桌面会话。"
+    "这一类请求只需简短回应正在转交。不要自己回答、猜测是否可用或声称已经操作。"
+    "等本机提供管家回执后，只朗读其中的真实结果。其他话题仍然正常回答。"
+)
 
 
 @dataclass(frozen=True)
@@ -81,6 +89,10 @@ class TaskChannel:
         self.signal = signal
         self.publish = publish
         self.enabled = enabled
+        self.aliases = ()
+        self.clear_dialogue = None
+        self.desktop = None
+        self.desktop_waits = set()
         self.clock = clock
         self.handoff = handoff
         self.closed = False
@@ -203,12 +215,19 @@ class TaskChannel:
         if origin and canonical(text).startswith(STOCK_WAKE):
             self.signal("stockWake", True)
             return
-        self.signal("user", text[:450])
-        # Exact, explicit session exit is distinct from conversational
-        # interruption. Back up the local detector without acting on fragments.
-        if origin and canonical(text) == DEFAULT_STOP:
+        if origin and end_requested(text, self.aliases, self.clear_dialogue):
             self.signal("nativeEnd", True)
             return
+        self.signal("user", text[:450])
+        if origin and self.desktop and not (self.service.pending or self.service.draft):
+            request = desktop_request(text)
+            if request:
+                self.signal("desktopCommand", True)
+                job = self.desktop.start(request)
+                waiter = asyncio.create_task(self._desktop_reply(job))
+                self.desktop_waits.add(waiter)
+                waiter.add_done_callback(self.desktop_waits.discard)
+                return
         if not origin or (not self.enabled and not self.handoff):
             return
         if self.queue.full():
@@ -217,6 +236,17 @@ class TaskChannel:
         self.queue.put_nowait((text, origin))
         if not self.worker or self.worker.done():
             self.worker = asyncio.create_task(self._run())
+
+    async def _desktop_reply(self, job):
+        # The client owns the task. A hangup cancels delivery to the old
+        # speaker but cannot cancel the accepted work or wake a new session.
+        try:
+            result = await asyncio.shield(job)
+            if result and not self.closed:
+                await self._receipt(voice_safe(result))
+        except (BridgeError, OSError, TimeoutError):
+            if not self.closed:
+                self.signal("taskError", "桌面回复请在原会话查看，不会重新提交。")
 
     async def _acknowledge(self, uid):
         await asyncio.sleep(0.65)
@@ -323,6 +353,8 @@ class TaskChannel:
         if self.closed:
             return
         self.closed = True
+        for task in self.desktop_waits:
+            task.cancel()
         self.active.clear()
         self.origin = None
         if self.nudge:
@@ -335,6 +367,8 @@ class TaskChannel:
 
     async def close(self):
         self.suspend()
+        if self.desktop_waits:
+            await asyncio.gather(*tuple(self.desktop_waits), return_exceptions=True)
         if self.nudge:
             await asyncio.gather(self.nudge, return_exceptions=True)
         if self.worker:
@@ -357,9 +391,29 @@ class NativeVoice(Live):
         self.channel_tasks = TaskChannel(
             service, signal, self.publish_receipt, enabled=controls, handoff=handoff
         )
+        self.recall = ""
         self.preview_id = None
         self.preview = None
         super().__init__(client, signal, audio)
+
+    def before_audio(self):
+        if self.done or self.channel_tasks.closed:
+            return
+        if self.mic.gate and not self.mic.gate():
+            return
+        if self.channel_tasks.desktop:
+            with contextlib.suppress(InvalidStateError, OSError):
+                self.channel.send(DESKTOP_CONTEXT)
+        if not self.recall:
+            return
+        try:
+            self.channel.send(_context_hint(self.recall))
+        except (InvalidStateError, OSError):
+            self.signal("taskError", "上次对话未能接续，这次已开始新对话。")
+        else:
+            self.signal("recallSent", True)
+        finally:
+            self.recall = ""
 
     @property
     def voice_confirmation(self):
@@ -375,7 +429,12 @@ class NativeVoice(Live):
         if self.channel_tasks.closed or (self.mic.gate and not self.mic.gate()):
             return
         self.channel_tasks.packet(data)
-        if not self.channel_tasks.enabled or not isinstance(data, dict) or self.done:
+        if (
+            not isinstance(data, dict)
+            or self.done
+            or self.channel_tasks.closed
+            or not (self.channel_tasks.enabled or self.channel_tasks.desktop)
+        ):
             return
         # Help GPT-Live distinguish quoted instructions from a question.
         # No action, confirmation or turn-taking decision can happen here.
@@ -404,9 +463,19 @@ class NativeVoice(Live):
         snippet = self.preview.replace(" ", "")
         action = intent(snippet)
         hint = None
-        if action and action.op in ("new", "append"):
+        if self.channel_tasks.desktop and (
+            desktop_request(snippet) or snippet.startswith("桌面助手")
+        ):
+            hint = DESKTOP_CONTEXT
+        elif self.channel_tasks.enabled and action and action.op in ("new", "append"):
             hint = DRAFT_CONTEXT
-        elif action and action.op in READS and "任务" in snippet and not snippet.endswith("任务"):
+        elif (
+            self.channel_tasks.enabled
+            and action
+            and action.op in READS
+            and "任务" in snippet
+            and not snippet.endswith("任务")
+        ):
             # Wait for explicit task words. An incomplete pronoun may lead
             # into an ordinary question such as remembering a number.
             hint = QUERY_CONTEXT

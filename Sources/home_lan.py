@@ -41,8 +41,19 @@ class RoomAudio:
         self.epoch = epoch
         self.input = deque()
         self.output = bytearray()
-        self.next_frame = 0
+        self.next_frame = 0.0
+        self.started = self.last_write = self.last_sent = None
+        self.render = None
+        self.frames = self.late = self.max_gap_ms = self.padded = 0
         self.live = True
+
+    def meters(self):
+        return {
+            "frames": self.frames,
+            "late": self.late,
+            "maxGapMs": self.max_gap_ms,
+            "padded": self.padded,
+        }
 
     def can_send(self):
         return (
@@ -73,6 +84,14 @@ class RoomAudio:
         if not self.can_send():
             return
         ensure(len(pcm) % 2 == 0 and len(self.output) + len(pcm) <= 96000 * 10)
+        if not pcm:
+            return
+        now = time.monotonic()
+        if not self.output and (self.last_write is None or now > self.next_frame + 0.005):
+            self.started = now
+            self.last_sent = None
+            self.next_frame = 0.0
+        self.last_write = now
         self.output.extend(pcm)
 
     def pending(self):
@@ -81,24 +100,61 @@ class RoomAudio:
         return len(self.output) / 96000 + max(0.0, self.next_frame - time.monotonic())
 
     def pump(self, now):
-        if not self.output or not self.can_send() or now < self.next_frame:
+        if not self.output or not self.can_send():
             return
+        # RTC yields variable blocks. Only an idle final fragment needs padding.
+        idle = now - self.last_write >= 0.075
+        if len(self.output) < FRAME and not idle:
+            return
+        # Prime at most 120 ms. Keep up to 98 ms (five frames) in flight,
+        # leaving one slot free in the speaker's revocable queue. The
+        # hardware mixer still holds at most 30 ms; flush can revoke the rest.
+        if self.started is not None:
+            if len(self.output) < 6 * FRAME and not idle and now - self.started < 0.12:
+                return
+            self.started = None
+        lead = self.next_frame - now
+        if lead > 0.078001:
+            return
+        if self.last_sent is not None:
+            self.max_gap_ms = max(self.max_gap_ms, round((now - self.last_sent) * 1000))
+            if lead < -0.001:
+                self.late += 1
+        self.padded += max(0, FRAME - len(self.output)) // 2
+        self.last_sent = now
+        self.frames += 1
         block = bytes(self.output[:FRAME]).ljust(FRAME, b"\0")
         del self.output[:FRAME]
         self.link.send(b"W", self.epoch, block)
-        self.next_frame = max(now - 0.01, self.next_frame) + 0.02
+        if self.render:
+            self.render(block, max(0.0, lead))
+        self.next_frame = max(now, self.next_frame) + 0.02
 
     def flush(self):
         if self.can_send():
             self.link.send(b"F", self.epoch)
         self.next_frame = 0.0
+        self.started = self.last_write = self.last_sent = None
         self.output.clear()
+
+    def end_call(self):
+        """Revoke this epoch before any slow RTC teardown or task receipt."""
+        if not self.live or self.link.voice is not self:
+            return
+        send_end = self.can_send()
+        self.close()
+        self.link.ignored = max(self.link.ignored, self.epoch)
+        # The pending set still owns the cleanup job. A new status must not cancel it.
+        self.link.voice = self.link.job = None
+        if send_end:
+            with contextlib.suppress(OSError, BridgeError):
+                self.link.send(b"X", self.epoch)
 
     def close(self):
         self.live = False
-        self.output.clear()
+        self.flush()
+        self.render = None
         self.input.clear()
-        self.next_frame = 0.0
 
 
 class Link:

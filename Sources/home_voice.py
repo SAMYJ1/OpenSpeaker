@@ -3,6 +3,7 @@
 import asyncio
 import ctypes as C
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -10,8 +11,9 @@ from pathlib import Path
 import numpy as np
 from agents import AcpClient, AgentSpec
 from bridge import Engine
+from desktop_relay import DesktopRelay, desktop_request
 from echo import Duplex
-from handoff import Handoff
+from handoff import Handoff, canonical
 from home_lan import Receiver
 from home_storage import InstallationCounts
 from live_tasks import NativeVoice
@@ -30,6 +32,21 @@ def cue_pcm():
     return np.rint(x).astype("<i2").tobytes()
 
 
+def reply_gain(pcm, db):
+    """Scale only the selected assistant. Soft-limit peaks, never alter stock volume."""
+    if db <= 0 or not pcm:
+        return pcm
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
+    samples *= 10 ** (min(db, 12) / 20)
+    magnitude = np.abs(samples)
+    hot = magnitude > 16000
+    if hot.any():
+        samples[hot] = np.copysign(
+            16000 + 14000 * np.tanh((magnitude[hot] - 16000) / 14000), samples[hot]
+        )
+    return np.rint(samples).astype("<i2").tobytes()
+
+
 def receiver_gain(pcm, factor):
     if factor <= 1:
         return pcm
@@ -43,14 +60,17 @@ def receiver_gain(pcm, factor):
 class ExternalChat:
     """One selected ACP session across a spoken follow-up, opened on demand."""
 
-    def __init__(self, spec):
+    def __init__(self, spec, recall=""):
         self.spec = spec
+        self.recall = recall
         self.client = None
 
     async def ask(self, text):
         if self.client is None:
             self.client = AcpClient(self.spec)
             await self.client.open()
+            text = self.recall + text
+            self.recall = ""
         chunks = []
         size = 0
 
@@ -80,12 +100,20 @@ class Household:
     def __init__(self, hub, assets, config):
         self.hub, self.assets, self.config = hub, assets, config
         self.spec = AgentSpec.load(config.get("agent", {}))
+        self.aliases = tuple(
+            canonical(name)
+            for name in re.split(r"[、，,/;；]", config.get("name", DEFAULT_NAME))
+            if canonical(name)
+        )
         self.external = self.spec.key != "codex"
         self.local = self.external or config.get("voice", "codex") == "melo"
+        self.desktop = None
+        self.desktop_id = config.get("desktopThread") if not self.external else None
         self.tasks = bool(config.get("tasks", True)) and not self.external
         self.turns = self.rec = self.speaker = self.client = self.det = None
         self.acp = None
         self.lock = asyncio.Lock()
+        self.gain_db = min(12, max(0, int(config.get("replyGain", 8))))
         self.cue = cue_pcm() if config.get("cue", True) else b""
         self.echo = not self.local or config.get("duplex", True)
         self.handoff = Handoff.from_settings(config.get("dot", {}), self.hub.request_handoff)
@@ -99,6 +127,23 @@ class Household:
     def emit(self, key, value):
         if key in ("user", "assistant"):
             self.counts.record(key, None)
+            if (
+                self.hub.tasks.draft
+                or self.hub.tasks.pending
+                or (key == "user" and self.desktop and desktop_request(value))
+            ):
+                self.hub.dialogue.skip()
+            else:
+                self.hub.dialogue.note(key, value)
+        elif key == "recallSent":
+            self.counts.record("recall", None)
+        elif key == "desktopCommand":
+            self.counts.record(key, None)
+            self.hub.dialogue.skip()
+        elif key == "voiceEnd":
+            self.counts.record("voiceEnd", None)
+        elif key == "taskWorking" and value:
+            self.hub.dialogue.skip()
         self.hub.send(key, value)
 
     def _load(self):
@@ -134,15 +179,35 @@ class Household:
                     service.restore(c.account_scope)
             self.hub.send("account", c.plan)
             self.client = c
+            if self.desktop_id and c.account_scope:
+                prior = self.hub.desktop
+                if prior and (prior.scope != c.account_scope or prior.target != self.desktop_id):
+                    await prior.close()
+                    self.hub.desktop = None
+                if not self.hub.desktop:
+                    self.hub.desktop = DesktopRelay(
+                        self.hub.tasks, self.desktop_id, c.account_scope, self.hub.send
+                    )
+                self.desktop = self.hub.desktop
         except BaseException:
             await c.close()
             raise
 
-    def _make(self, client, signal, audio):
+    def _make(self, client, signal, play):
+        def audio(pcm):
+            play(reply_gain(pcm, self.gain_db))
+
+        scope = self.spec if self.external else client.account_scope
+        recall = self.hub.dialogue.begin(scope)
         if not self.local:
-            return NativeVoice(
+            voice = NativeVoice(
                 client, signal, audio, self.hub.tasks, controls=self.tasks, handoff=self.handoff
             )
+            voice.channel_tasks.desktop = self.desktop
+            voice.channel_tasks.aliases = self.aliases
+            voice.channel_tasks.clear_dialogue = self.hub.clear_dialogue
+            voice.recall = recall
+            return voice
         local = RoutedVoice(
             client,
             signal,
@@ -153,9 +218,14 @@ class Household:
             controls=self.tasks,
             handoff=self.handoff,
         )
+        local.desktop = self.desktop
+        local.aliases = self.aliases
+        local.clear_dialogue = self.hub.clear_dialogue
         if self.external:
-            self.acp = ExternalChat(self.spec)
+            self.acp = ExternalChat(self.spec, recall)
             local.chat = self.acp
+        else:
+            local.chat.recall = recall
         return local
 
     async def turn(self, io):
@@ -189,8 +259,8 @@ class Household:
             self.hub.engine = engine
             try:
                 engine.wake(time.monotonic())
-                if self.cue and engine.duplex:
-                    engine.duplex.render(self.cue, 0)
+                if engine.duplex:
+                    io.render = engine.duplex.render
                 last = 0.0
                 gain = 16
                 while not self.stop.is_set() and io.can_send() and engine.live and not engine.ended:
@@ -209,7 +279,7 @@ class Household:
                     await engine.tick()
                     await asyncio.sleep(0.006)
             finally:
-                self.counts.record("stop", None)
+                self.counts.record("stop", io.meters())
                 engine.release_audio()
                 try:
                     await engine.reset()

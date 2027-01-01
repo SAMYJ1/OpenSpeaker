@@ -18,6 +18,7 @@ final class Studio: ObservableObject {
   let isHome = false
   #endif
   @Published var homeState = "offline"
+  @Published var desktopStatus = ""
   @Published var phase = "off"
   private var restartConfiguration:[String:Any]?
   func runAtHome(_ config:[String:Any]){
@@ -129,6 +130,7 @@ final class Studio: ObservableObject {
   }
   func apply(_ value: Connections) {
     guard (!busy || (isHome && !listening)), proposal == nil, !updating, value.validation == nil else { return }
+    if value.linkedDesktop != connections.linkedDesktop { desktopStatus = "" }
     connections = value
     value.store()
     taskInfo = (isHome ? "语音助手已设为 " : "新任务将交给 ") + value.label + "。已在跑的任务保持原服务。"
@@ -266,6 +268,8 @@ final class Studio: ObservableObject {
       case "level": peak = min(1, (o["value"] as? Double ?? 0) * 4)
       case "remaining": seconds = o["value"] as? Int ?? 0
       case "error": message = text
+      case "desktopStatus": desktopStatus = text
+      case "dialogueCleared": history = []
       case "home": homeState=text
       case "homeError":message=text
       case "stopped":
@@ -336,6 +340,13 @@ final class Studio: ObservableObject {
     peak = 0
     stopping = false
     seconds = 0
+  }
+  func clearDialogue() {
+    history = []
+    if isHome, child?.isRunning == true { submit(["cmd": "clearDialogue"]) }
+  }
+  func setReplyGain(_ db: Int) {
+    if isHome, busy, child?.isRunning == true { submit(["cmd": "replyGain", "db": db]) }
   }
   func endTurn() { if busy { submit(["cmd": "end"]) } }
   func stop() {

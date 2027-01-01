@@ -14,6 +14,7 @@
     @AppStorage("wake-v2") private var name = "小白小白、你好小白"
     @AppStorage("mode-v1") private var mode = "chat"
     @AppStorage("window-v1") private var seconds = 45
+    @AppStorage("home.replyGain") private var replyGain = 8.0
     @AppStorage("cue-v1") private var cue = true
     @AppStorage("task-controls-v2") private var tasks = true
     @AppStorage("read-progress-v2") private var details = true
@@ -63,12 +64,12 @@
       if !configured { return "尚未登记家庭版音箱，不会打开麦克风。" }
       if paused { return "已停止自定义唤醒，原生小爱仍可用。" }
       if studio.homeState == "muted" { return "自定义语音已停止，解除后回到本地待唤醒。" }
-      if studio.listening && studio.seconds > 0 { return "还可直接追问 \(studio.seconds) 秒，无需重复唤醒词。" }
+      if studio.listening && studio.seconds > 0 { return "还可直接追问 \(studio.seconds) 秒，说「你挂断」即可结束。" }
       if studio.homeState == "standby" {
         return external
           ? "说「\(firstName)」，就能与 \(studio.connections.label) 对话。" : "说「\(firstName)，现在有哪些任务在跑？」"
       }
-      if studio.homeState == "conversation" { return "说「结束对话」回到本地待机。" }
+      if studio.homeState == "conversation" { return "说「你挂断」或「结束对话」回到待机。" }
       if studio.homeState == "native" || studio.stockBusy { return "等小爱说完，音箱会自动回到待唤醒状态。" }
       return "同一家庭网络内自动连接，断线后会自行重试。"
     }
@@ -82,7 +83,8 @@
       [
         "transport": "home", "name": name, "mode": mode, "seconds": seconds, "cue": cue,
         "voice": external ? "melo" : voice, "tasks": !external && tasks, "details": details,
-        "duplex": true,
+        "duplex": true, "replyGain": Int(replyGain),
+        "desktopThread": studio.connections.linkedDesktop ?? "",
       ]
     }
     func resume() {
@@ -113,11 +115,14 @@
     }
     @ViewBuilder var history: some View {
       HStack {
-        Text("本次对话").font(.headline)
+        Text("最近对话").font(.headline)
         Spacer()
         if !studio.history.isEmpty {
           Button("清空显示") { studio.history = [] }.buttonStyle(.plain).foregroundStyle(.secondary)
         }
+        Button("清除对话记忆") { studio.clearDialogue() }
+          .buttonStyle(.plain).foregroundStyle(jade)
+          .help("结束当前对话并清除本机保留的上文和显示，不影响任务与编号。")
       }
       ScrollViewReader { proxy in
         ScrollView {
@@ -125,7 +130,7 @@
             if studio.history.isEmpty {
               Label("待机时只在音箱本地识别称呼。", systemImage: "ear")
               Label("随时喊「小爱同学」，原生助手优先。", systemImage: "waveform.badge.mic")
-              Label("说「结束对话」，下次再喊名字就能继续。", systemImage: "bubble.left.and.bubble.right")
+              Label("说「你挂断」结束，1 小时内再喊名字可接着聊。", systemImage: "bubble.left.and.bubble.right")
             } else {
               ForEach(studio.history) { item in
                 HStack(alignment: .top, spacing: 12) {
@@ -256,6 +261,13 @@
           .font(.caption).foregroundStyle(.secondary).frame(
             maxWidth: .infinity, alignment: .leading)
         }.disabled(studio.listening || studio.stopping || studio.settings)
+        HStack(spacing: 10) {
+          Label("回答音量", systemImage: "speaker.wave.2")
+          Slider(value: $replyGain, in: 0...12, step: 1)
+            .accessibilityLabel("自定义助手回答增益")
+          Text("+\(Int(replyGain)) dB").monospacedDigit().frame(width: 56, alignment: .trailing)
+        }
+        .help("只调节自定义助手回答的响度。0 dB 为原始响度，默认 +8 dB。小爱同学和唤醒提示音不变。")
         Divider()
         history
         Label("关掉窗口后仍在菜单栏运行，退出应用会停止服务。", systemImage: "menubar.rectangle").font(.caption)
@@ -270,6 +282,9 @@
           initial = false
           resume()
         }
+      }
+      .onChange(of: replyGain) { _, v in
+        if !preview { studio.setReplyGain(Int(v)) }
       }
       .onChange(of: mode) { _, _ in changed() }
       .onChange(of: seconds) { _, _ in changed() }
@@ -288,6 +303,14 @@
     func applicationDidFinishLaunching(_ n: Notification) {
       let a = CommandLine.arguments
       let preview = a.count == 3 && a[1] == "--render-home"
+      if !preview, studio.connections.desktopThread == nil,
+        let arg = a.first(where: { $0.hasPrefix("--bind-desktop=") }),
+        let id = UUID(uuidString: String(arg.dropFirst("--bind-desktop=".count)))
+      {
+        studio.connections.desktopThread = id.uuidString.lowercased()
+        studio.connections.desktopEnabled = true
+        studio.connections.store()
+      }
       if !preview && a.contains("--enable-at-login")
         && SMAppService.mainApp.status == .notRegistered
       {
@@ -296,6 +319,8 @@
         }
       }
       if preview {
+        studio.connections.desktopEnabled = true
+        studio.connections.desktopThread = UUID().uuidString
         studio.busy = true
         studio.homeState = "standby"
         studio.phase = "standby"

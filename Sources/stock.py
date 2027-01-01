@@ -1,15 +1,16 @@
-"""A local second opinion on the factory name during a custom call.
+"""Post-wake, local second opinion for native takeover and explicit hangup.
 
-Runs only after a custom wake. The worker yields a boolean, never a transcript
-or an action. A slow recognition cannot build a queue or enter the next call.
+No transcript leaves the recognizer. A partial phrase may confirm the factory
+name, but never terminates the call as a user-requested hangup.
 """
 
 import asyncio
 from collections import deque
 
+from call_state import hangup
 from handoff import canonical
 from session import BridgeError
-from wakeword import STOCK_WAKE
+from wakeword import END, NATIVE, STOCK_WAKE
 
 
 class StockWake:
@@ -24,21 +25,33 @@ class StockWake:
             self.worker.cancel()
         self.worker = None
         self.frames.clear()
-        self.quiet = 0
-        self.voice = 0
+        self.quiet = self.voice = self.sequence = 0
         self.next_check = 30
+        self.playing = False
+        self.end_after = None
 
-    def _matches(self, data):
+    def _matches(self, data, complete, sequence):
         try:
-            return canonical(self.recognizer.decode(data)).startswith(STOCK_WAKE)
+            text = self.recognizer.decode(data)
+            value = canonical(text)
+            if value.startswith(STOCK_WAKE):
+                return NATIVE, sequence
+            # Fast path only for explicit actions. Leave ambiguous farewells
+            # and double talk to the complete, attributed user transcript.
+            if complete and ("挂" in value or "结束" in value) and hangup(text):
+                return END, sequence
         except BridgeError:
-            return False
+            pass
+        return 0, sequence
 
-    def push(self, pcm, voiced):
+    def push(self, pcm, voiced, *, playing=False):
         self.frames.append(pcm)
         if voiced:
             self.quiet = 0
             self.voice += 1
+            self.sequence += 1
+            self.end_after = None
+            self.playing |= playing
         else:
             self.quiet += 1
             if self.quiet >= 15:
@@ -47,16 +60,29 @@ class StockWake:
                     self.frames.popleft()
                 self.voice = 0
                 self.next_check = 30
-        # Short invocations can finish between two scheduled decodes. Allow
-        # the final syllable to land before discarding the short VAD tail.
+                self.playing = False
         tail = self.quiet == 8 and self.voice >= 10
         if (not tail and self.voice < self.next_check) or self.worker:
             return
         self.next_check = self.voice + 14
-        self.worker = asyncio.create_task(asyncio.to_thread(self._matches, b"".join(self.frames)))
+        complete = tail and len(self.frames) < self.frames.maxlen and not self.playing
+        self.worker = asyncio.create_task(
+            asyncio.to_thread(self._matches, b"".join(self.frames), complete, self.sequence)
+        )
+
+    def take(self):
+        if self.worker and self.worker.done():
+            task, self.worker = self.worker, None
+            if not task.cancelled():
+                flags, sequence = task.result()
+                if flags == NATIVE:
+                    return NATIVE
+                if flags == END and self.sequence == sequence:
+                    self.end_after = sequence
+        if self.quiet >= 15 and self.end_after == self.sequence:
+            self.end_after = None
+            return END
+        return 0
 
     def hit(self):
-        if not self.worker or not self.worker.done():
-            return False
-        task, self.worker = self.worker, None
-        return not task.cancelled() and task.result()
+        return self.take() == NATIVE

@@ -9,6 +9,22 @@ struct Connections: Codable, Equatable {
   var dot = true
   var contact = "呼叫点点"
   var shortcut = ""
+  var desktopThread: String?
+  var desktopEnabled: Bool?
+
+  var desktopID: String? {
+    var raw = (desktopThread ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let prefix = "codex://threads/"
+    if raw.hasPrefix(prefix) { raw = String(raw.dropFirst(prefix.count)) }
+    return UUID(uuidString: raw)?.uuidString.lowercased()
+  }
+  var linkedDesktop: String? {
+    kind == "codex" && desktopEnabled == true ? desktopID : nil
+  }
+  func showDesktop() {
+    guard let id = linkedDesktop, let url = URL(string: "codex://threads/\(id)") else { return }
+    NSWorkspace.shared.open(url)
+  }
 
   var label: String {
     switch kind {
@@ -22,6 +38,9 @@ struct Connections: Codable, Equatable {
   }
   var call: [String: Any] { ["enabled": dot, "phrase": contact] }
   var validation: String? {
+    if kind == "codex" && desktopEnabled == true && desktopID == nil {
+      return "请从 ChatGPT 复制桌面会话的本地链接或 ID。"
+    }
     if dot && !(3...24).contains(contact.filter { $0.isNumber || $0.isLetter }.count) {
       return "请填写 3 到 24 字的联系口令。"
     }
@@ -148,6 +167,26 @@ struct ConnectionsView: View {
                 .font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
           }.padding(15).background(tone.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+          if studio.isHome && draft.kind == "codex" {
+            VStack(alignment: .leading, spacing: 10) {
+              Toggle("ChatGPT 桌面助手", isOn: Binding(
+                get: { draft.desktopEnabled == true },
+                set: { draft.desktopEnabled = $0 }
+              )).font(.headline).toggleStyle(.switch).controlSize(.small)
+              Text("说「桌面助手，帮我……」或明确要求使用插件、技能、Computer Use。只有这类请求会进入指定会话，沿用客户端的审批和历史记录。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+              if draft.desktopEnabled == true {
+                TextField("ChatGPT 本地会话链接或 ID", text: Binding(
+                  get: { draft.desktopThread ?? "" }, set: { draft.desktopThread = $0 }
+                )).textFieldStyle(.roundedBorder).font(.callout.monospaced())
+                HStack {
+                  Button("打开会话") { draft.showDesktop() }.disabled(draft.desktopID == nil)
+                  Text("同屋的人也能发起请求。请保持 ChatGPT 在运行。")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+              }
+            }.padding(15).background(tone.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+          }
           VStack(alignment: .leading, spacing: 10) {
             HStack {
               Label("联系 Dot", systemImage: "phone").font(.headline)

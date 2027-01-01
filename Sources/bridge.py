@@ -105,7 +105,7 @@ class Engine:
     def in_session(self, pcm):
         flags = self.detect_in_call(pcm)
         if self.live and self.stock_guard and not flags & (NATIVE | END):
-            self.stock_guard.push(pcm, bool(flags & VOICE))
+            self.stock_guard.push(pcm, bool(flags & VOICE), playing=self.playing or self.out_speech)
         return flags
 
     @property
@@ -133,9 +133,17 @@ class Engine:
             self.release_audio(stock=True)
             return
         if name == "nativeEnd":
+            self.emit("voiceEnd", True)
             self.release_audio()
             return
-        if name in ("taskInfo", "taskError", "taskWorking", "handoff"):
+        if name in (
+            "taskInfo",
+            "taskError",
+            "taskWorking",
+            "handoff",
+            "recallSent",
+            "desktopCommand",
+        ):
             self.emit(name, value)
             return
         if name == "nativeInput":
@@ -203,7 +211,7 @@ class Engine:
             self.out_speech = True
             self.recent_audio = now
         if self.out_speech and now - self.recent_audio < 0.28:
-            if self.duplex:
+            if self.duplex and not getattr(self.io, "render", None):
                 self.duplex.render(pcm, self.io.pending())
             self.io.write(pcm)
             self.playing = True
@@ -279,6 +287,8 @@ class Engine:
         self.io.flush()
         if self.discard_input:
             self.discard_input()
+        if self.live and hasattr(self.io, "end_call"):
+            self.io.end_call()
         self.playing = self.out_speech = self.prev_voice = False
         if stock:
             self.stock_busy = True
@@ -584,8 +594,12 @@ class Engine:
             self.playing = False
         if not self.live:
             return
-        if not self.ended and self.stock_guard and self.stock_guard.hit():
-            self.release_audio(stock=True)
+        if not self.ended and self.stock_guard:
+            action = self.stock_guard.take()
+            if action == NATIVE:
+                self.release_audio(stock=True)
+            elif action == END:
+                self.signal("nativeEnd", True)
         if self.ended or (
             self.session_limit is not None and now - self.window.woke >= self.session_limit
         ):

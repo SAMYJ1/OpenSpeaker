@@ -22,6 +22,7 @@ INSTRUCTIONS = (
 class TextChat:
     def __init__(self, client):
         self.client = client
+        self.recall = ""
         self.tid = None
         self.result = None
         self.turn = None
@@ -54,8 +55,11 @@ class TextChat:
                     self.result.set_result(narration(value, 150, short=True))
 
     async def ask(self, text):
+        current = text[:800]
         if not self.tid:
             self.tid = await ephemeral(self.client, INSTRUCTIONS)
+            current = self.recall + current
+            self.recall = ""
         elif time.monotonic() - self.client.last_check > 20:
             await self.client.check()
         self.client.handler = self.event
@@ -64,8 +68,7 @@ class TextChat:
         self.result = asyncio.get_running_loop().create_future()
         try:
             answer = await self.client.request(
-                "turn/start",
-                {"threadId": self.tid, "input": [{"type": "text", "text": text[:800]}]},
+                "turn/start", {"threadId": self.tid, "input": [{"type": "text", "text": current}]}
             )
             self.turn = answer["turn"]["id"]
             output = await asyncio.wait_for(self.result, 40)

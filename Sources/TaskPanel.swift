@@ -100,6 +100,19 @@ struct TaskPanel: View {
         .disabled((studio.isHome ? studio.listening : studio.busy) || studio.updating || studio.proposal != nil || selected != nil)
       }.padding(11).background(tone.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
 
+      if studio.isHome, studio.connections.linkedDesktop != nil {
+        HStack(spacing: 9) {
+          Image(systemName: "macwindow").foregroundStyle(tone)
+          VStack(alignment: .leading, spacing: 4) {
+            Text("ChatGPT 桌面助手").font(.callout.weight(.semibold))
+            Text(studio.desktopStatus.isEmpty ? "试试说「桌面助手，帮我用 GitHub 查仓库」" : studio.desktopStatus)
+              .lineLimit(3).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          Spacer()
+          Button("打开会话") { studio.connections.showDesktop() }
+        }.padding(.horizontal, 8).padding(.vertical, 3)
+      }
       Picker("范围", selection: $recent) {
         Text("进行中 · \(active)").tag(false)
         Text("最近任务").tag(true)

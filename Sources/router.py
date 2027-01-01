@@ -7,12 +7,14 @@ import threading
 import time
 from collections import deque
 
+from call_state import end_requested
+from desktop_relay import desktop_request
 from handoff import canonical
 from narration import voice_safe
 from session import BridgeError
 from task_intent import READS, intent, listed_reference, task_followup
 from text_chat import TextChat
-from wakeword import DEFAULT_STOP, STOCK_WAKE
+from wakeword import STOCK_WAKE
 
 
 class Recognizer:
@@ -104,6 +106,9 @@ class RoutedVoice:
         self.interrupted = False
         self.defer_cue = True
         self.handled = 0
+        self.aliases = ()
+        self.clear_dialogue = None
+        self.desktop = None
 
     @property
     def busy(self):
@@ -187,12 +192,21 @@ class RoutedVoice:
             if canonical(text).startswith(STOCK_WAKE):
                 self.signal("stockWake", True)
                 return
-            if canonical(text) == DEFAULT_STOP:
+            if end_requested(text, self.aliases, self.clear_dialogue):
                 self.signal("nativeEnd", True)
                 return
             if self.handoff and self.handoff(text):
                 return
             self.tasks.expire()
+            if self.desktop and not (self.tasks.pending or self.tasks.draft):
+                request = desktop_request(text)
+                if request:
+                    self.signal("user", text[:380])
+                    self.signal("desktopCommand", True)
+                    result = await asyncio.shield(self.desktop.start(request))
+                    if not self.done and result:
+                        await self._speak(result)
+                    return
             action = intent(text, self.tasks.pending is not None) if self.controls else None
             if self.controls and not action and not self.tasks.draft and not self.tasks.pending:
                 action = self.read_query(text)

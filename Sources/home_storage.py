@@ -140,11 +140,25 @@ class InstallationCounts:
         if time.monotonic() >= self.deadline:
             self.path = None
             return
-        if key not in ("board", "user", "assistant", "start", "stop", "connected"):
+        if key not in (
+            "board",
+            "user",
+            "assistant",
+            "start",
+            "stop",
+            "connected",
+            "desktopCommand",
+            "voiceEnd",
+            "recall",
+        ):
             return
         row = {"kind": key, "at": round(time.time(), 3)}
         if key == "board" and isinstance(value, dict):
             row.update({k: value[k] for k in self.numeric if type(value.get(k)) is int})
+        if key == "stop" and isinstance(value, dict):
+            for name in ("frames", "late", "maxGapMs", "padded"):
+                if type(value.get(name)) is int:
+                    row[name] = value[name]
         try:
             fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
             try:

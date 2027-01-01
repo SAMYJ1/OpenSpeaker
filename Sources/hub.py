@@ -12,6 +12,7 @@ from pathlib import Path
 
 from agents import AgentSpec, probe_agent
 from bridge import Engine, send
+from call_state import RecentDialogue
 from echo import Duplex
 from handoff import Handoff
 from live_tasks import NativeVoice
@@ -33,6 +34,9 @@ class Hub:
         self.send = emit
         self.tasks = Tasks(workspace, emit, reference_dir=Path(workspace).parent / "TaskIndex")
         self.voice = None
+        self.dialogue = RecentDialogue()
+        self.desktop = None
+        self.home_service = None
         self.stop = asyncio.Event()
         self.engine = None
         self.shutting_down = False
@@ -57,6 +61,8 @@ class Hub:
                 await asyncio.wait_for(self.tasks.dirty.wait(), timeout=1)
             except TimeoutError:
                 pass
+            if self.dialogue.expire():
+                self.send("dialogueCleared", True)
             fired = self.tasks.dirty.is_set()
             self.tasks.dirty.clear()
             self.tasks.expire()
@@ -76,8 +82,8 @@ class Hub:
         from home_voice import Household
 
         try:
-            service = Household(self, ASSETS, config)
-            await service.serve()
+            self.home_service = Household(self, ASSETS, config)
+            await self.home_service.serve()
         except (OSError, ValueError, BridgeError, RuntimeError) as error:
             self.send(
                 "homeError",
@@ -86,6 +92,7 @@ class Hub:
         except Exception as error:  # noqa: BLE001 - never leak a provider error to the GUI
             self.send("homeError", "家庭音箱服务未就绪 · " + type(error).__name__)
         finally:
+            self.home_service = None
             self.send("stopped", True)
             if self.destination and not self.shutting_down:
                 self.send("handoff", self.destination)
@@ -349,6 +356,10 @@ class Hub:
         finally:
             self.send("updating", False)
 
+    def clear_dialogue(self):
+        self.dialogue.clear()
+        self.send("dialogueCleared", True)
+
     def accept(self, msg):
         cmd = msg.get("cmd")
         if cmd == "home" and (not self.voice or self.voice.done()):
@@ -362,6 +373,14 @@ class Hub:
             self.destination = None
             if self.engine:
                 self.engine.release_audio()
+        elif cmd == "replyGain":
+            db = msg.get("db")
+            if self.home_service and type(db) is int:
+                self.home_service.gain_db = min(12, max(0, db))
+        elif cmd == "clearDialogue":
+            if self.engine:
+                self.engine.release_audio()
+            self.clear_dialogue()
         elif cmd == "end":
             if self.engine:
                 self.engine.release_audio()
@@ -409,6 +428,8 @@ class Hub:
                 await asyncio.gather(self.voice, return_exceptions=True)
             if self.action:
                 await asyncio.gather(self.action, return_exceptions=True)
+            if self.desktop:
+                await self.desktop.close()
             await self.tasks.close()
             await asyncio.gather(self.monitor, return_exceptions=True)
 
