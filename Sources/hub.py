@@ -72,6 +72,25 @@ class Hub:
                         self.send("taskError", "任务状态暂未刷新。上次记录可能过时。")
                     self.next_refresh = time.monotonic() + 12
 
+    async def home(self, config):
+        from home_voice import Household
+
+        try:
+            service = Household(self, ASSETS, config)
+            await service.serve()
+        except (OSError, ValueError, BridgeError, RuntimeError) as error:
+            self.send(
+                "homeError",
+                str(error) if isinstance(error, BridgeError) else "请检查家庭音箱与唤醒词设置。",
+            )
+        except Exception as error:  # noqa: BLE001 - never leak a provider error to the GUI
+            self.send("homeError", "家庭音箱服务未就绪 · " + type(error).__name__)
+        finally:
+            self.send("stopped", True)
+            if self.destination and not self.shutting_down:
+                self.send("handoff", self.destination)
+            self.destination = None
+
     async def microphone(self, config):
         client = rec = det = io = speaker = turns = None
         temp = tempfile.TemporaryDirectory(prefix="openspeaker-voice-")
@@ -332,7 +351,10 @@ class Hub:
 
     def accept(self, msg):
         cmd = msg.get("cmd")
-        if cmd == "start" and (not self.voice or self.voice.done()):
+        if cmd == "home" and (not self.voice or self.voice.done()):
+            self.stop = asyncio.Event()
+            self.voice = asyncio.create_task(self.home(msg))
+        elif cmd == "start" and (not self.voice or self.voice.done()):
             self.stop = asyncio.Event()
             self.voice = asyncio.create_task(self.microphone(msg))
         elif cmd == "stop":

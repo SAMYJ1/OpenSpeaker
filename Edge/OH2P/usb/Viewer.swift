@@ -24,7 +24,7 @@ struct Readout: View {
         Image(systemName: "cable.connector").font(.system(size: 19, weight: .semibold))
           .foregroundStyle(.teal)
         Text("启动诊断").font(.title2.weight(.semibold))
-        Text("OH2P · RC7").font(.caption.monospaced().weight(.medium)).foregroundStyle(.secondary)
+        Text("OH2P · 家庭版").font(.caption.monospaced().weight(.medium)).foregroundStyle(.secondary)
         Spacer()
         Picker("来源", selection: Binding(get: { model.mode }, set: { model.select($0) })) {
           Text("真实 USB").tag(Mode.live)
@@ -172,7 +172,7 @@ struct BootViewer: App {
     }
   }
   var body: some Scene {
-    Window("OpenSpeaker · RC7 USB 启动诊断", id: "startup") {
+    Window("OpenSpeaker · 家庭版 USB 启动诊断", id: "startup") {
       Readout(model: model)
         .onAppear { model.select(.live) }
         .onDisappear { model.pauseIfLive() }

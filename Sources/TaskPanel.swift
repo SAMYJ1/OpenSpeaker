@@ -96,8 +96,8 @@ struct TaskPanel: View {
         } label: {
           Label("配置", systemImage: "slider.horizontal.3")
         }
-        .help("选择 Codex、Antigravity 或自定义 ACP，设置 Dot 通话入口。请先停止监听。")
-        .disabled(studio.busy || studio.updating || studio.proposal != nil || selected != nil)
+        .help(studio.isHome ? "设置喊醒后要连接的 Agent" : "选择 Codex、Antigravity 或自定义 ACP，设置 Dot 通话入口。请先停止监听。")
+        .disabled((studio.isHome ? studio.listening : studio.busy) || studio.updating || studio.proposal != nil || selected != nil)
       }.padding(11).background(tone.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
 
       Picker("范围", selection: $recent) {

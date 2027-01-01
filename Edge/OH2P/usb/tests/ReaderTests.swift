@@ -3,12 +3,13 @@ import Foundation
 @main
 struct ReaderTests {
   @MainActor static func main() throws {
-    guard Set(Entry.names.keys) == Set(1...150) else {
-      print("FAIL: RC7 step labels missing")
+    guard Set(Entry.names.keys) == Set(1...154) else {
+      print("FAIL: Home step labels missing")
       exit(1)
     }
     for n in [
-      134, 137, 140, 141, 144, 147, 149, 9, 19, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 63,
+      134, 137, 140, 141, 144, 147, 149, 152, 9, 19, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+      63,
     ] {
       precondition(Entry(id: 0, time: 0, code: n).fault)
     }

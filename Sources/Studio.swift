@@ -12,7 +12,35 @@ struct Utterance: Identifiable {
 
 @MainActor
 final class Studio: ObservableObject {
+  #if HOME
+  let isHome = true
+  #else
+  let isHome = false
+  #endif
+  @Published var homeState = "offline"
   @Published var phase = "off"
+  private var restartConfiguration:[String:Any]?
+  func runAtHome(_ config:[String:Any]){
+    guard isHome else{return}
+    if busy {
+      restartConfiguration=config
+      stop()
+      return
+    }
+    if let name=config["name"]as?String, name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty{
+       message="请输入唤醒词。";return
+    }
+    message="";homeState="loading"; stockBusy=false; busy=true; stopping=false
+    phase="preparing";overlap="";speakerLabel="";interruptions=0
+    var c=config
+    c["cmd"]="home"
+    c["dot"]=connections.call
+    submit(c)
+  }
+  func pauseHome(){
+    restartConfiguration=nil
+    stop()
+  }
   @Published var inputName = ""
   @Published var account = ""
   @Published var message = ""
@@ -100,14 +128,14 @@ final class Studio: ObservableObject {
     }
   }
   func apply(_ value: Connections) {
-    guard !busy, proposal == nil, !updating, value.validation == nil else { return }
+    guard (!busy || (isHome && !listening)), proposal == nil, !updating, value.validation == nil else { return }
     connections = value
     value.store()
-    taskInfo = "新任务将交给 " + value.label + "。已在跑的任务保持原服务。"
+    taskInfo = (isHome ? "语音助手已设为 " : "新任务将交给 ") + value.label + "。已在跑的任务保持原服务。"
     taskFailure = false
   }
   func probe(_ value: Connections) {
-    guard !busy, proposal == nil, !updating, value.validation == nil else { return }
+    guard (!busy || (isHome && !listening)), proposal == nil, !updating, value.validation == nil else { return }
     agentStatus = "正在核验连接…"
     submit(["cmd": "probe", "agent": value.launch])
   }
@@ -158,6 +186,14 @@ final class Studio: ObservableObject {
       "HOME": home, "USER": NSUserName(), "LOGNAME": NSUserName(), "TMPDIR": NSTemporaryDirectory(),
       "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "LANG": "en_US.UTF-8",
     ]
+    #if HOME
+    if let marker=CommandLine.arguments.first(where:{$0.hasPrefix("--installation-counters=")}) {
+      let token=String(marker.dropFirst("--installation-counters=".count))
+      if token.count==24 && token.allSatisfy({$0.isHexDigit}){
+        proc.environment?["OPENSPEAKER_COUNTERS"]=token
+      }
+    }
+    #endif
     proc.standardInput = input
     proc.standardOutput = output
     proc.standardError = FileHandle.nullDevice
@@ -230,7 +266,14 @@ final class Studio: ObservableObject {
       case "level": peak = min(1, (o["value"] as? Double ?? 0) * 4)
       case "remaining": seconds = o["value"] as? Int ?? 0
       case "error": message = text
-      case "stopped": micDown()
+      case "home": homeState=text
+      case "homeError":message=text
+      case "stopped":
+        micDown()
+        if let next=restartConfiguration {
+          restartConfiguration=nil
+          runAtHome(next)
+        }
       case "updating": updating = o["value"] as? Bool ?? false
       case "tasks":
         if let box = o["value"] as? [String: Any], let values = box["cards"],
@@ -264,7 +307,7 @@ final class Studio: ObservableObject {
       case "user", "assistant":
         history.append(
           .init(
-            who: k == "user" ? "你" : (speakerLabel.hasPrefix("任务") ? "任务" : "Codex"), text: text))
+            who: k == "user" ? "你" : (speakerLabel.hasPrefix("任务") ? "任务" : (isHome ? connections.label : "Codex")), text: text))
         if history.count > 28 { history.removeFirst() }
       default: break
       }
@@ -618,6 +661,7 @@ struct MainView: View {
     .onAppear { model.refresh() }
   }
 }
+#if !HOME
 @MainActor
 class Delegate: NSObject, NSApplicationDelegate {
   var studio = Studio()
@@ -682,3 +726,5 @@ class Delegate: NSObject, NSApplicationDelegate {
     withExtendedLifetime(controller) { app.run() }
   }
 }
+
+#endif

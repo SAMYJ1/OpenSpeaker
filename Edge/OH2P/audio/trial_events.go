@@ -163,11 +163,15 @@ const (
 	renewWait                checkpoint = 148
 	renewNoMatch             checkpoint = 149
 	renewAlreadySeen         checkpoint = 150
+	homePolicyOK             checkpoint = 151
+	homePolicyConflict       checkpoint = 152
+	homeWaiting              checkpoint = 153
+	homeOnline               checkpoint = 154
 )
 
 type eventHistory struct {
 	mu      sync.Mutex
-	seen    [renewAlreadySeen + 1]bool
+	seen    [homeOnline + 1]bool
 	written int
 	save    func(checkpoint)
 }

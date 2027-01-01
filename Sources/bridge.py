@@ -59,7 +59,9 @@ class Engine:
         overlap_recognizer=None,
         turn_model=None,
         stock_recognizer=None,
+        session_limit=180,
     ):
+        self.session_limit = session_limit
         self.io = terminal
         self.can_send = getattr(terminal, "can_send", None)
         self.discard_input = getattr(terminal, "discard_input", None)
@@ -584,7 +586,9 @@ class Engine:
             return
         if not self.ended and self.stock_guard and self.stock_guard.hit():
             self.release_audio(stock=True)
-        if self.ended or now - self.window.woke >= 180:
+        if self.ended or (
+            self.session_limit is not None and now - self.window.woke >= self.session_limit
+        ):
             await self.reset()
             return
         if not self.live.active:

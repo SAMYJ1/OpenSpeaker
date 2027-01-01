@@ -20,6 +20,16 @@ def issue(folder, *, status_seconds=None):
         if type(status_seconds) is not int or not 120 <= status_seconds <= 900:
             raise ValueError("Status credentials require 120 through 900 seconds")
         start, end = now, now + timedelta(seconds=status_seconds)
+    return _issue(folder, start, end, status_seconds)
+
+
+def issue_home(folder):
+    """One private installation, independent of the LAN address or session."""
+    start = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=3)
+    return _issue(folder, start, start + timedelta(days=3650), None)
+
+
+def _issue(folder, start, end, status_seconds):
     root = Path(folder)
     root.mkdir(mode=0o700, parents=False, exist_ok=False)
 

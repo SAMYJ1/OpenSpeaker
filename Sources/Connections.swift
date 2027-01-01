@@ -104,13 +104,13 @@ struct ConnectionsView: View {
           studio.apply(draft)
           dismiss()
         }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent).tint(tone)
-          .disabled(draft.validation != nil || studio.updating)
+          .disabled(draft.validation != nil || studio.updating || (studio.isHome && studio.listening))
       }
       ScrollView {
         VStack(alignment: .leading, spacing: 14) {
           VStack(alignment: .leading, spacing: 10) {
-            Text("新任务交给").font(.headline)
-            Picker("新任务交给", selection: $draft.kind) {
+            Text(studio.isHome ? "唤醒后连接" : "新任务交给").font(.headline)
+            Picker(studio.isHome ? "唤醒后的助手" : "新任务交给", selection: $draft.kind) {
               Text("Codex").tag("codex")
               Text("Antigravity").tag("agy")
               Text("自定义 ACP").tag("acp")
@@ -118,9 +118,9 @@ struct ConnectionsView: View {
             Group {
               switch draft.kind {
               case "codex":
-                Text("用当前 ChatGPT 订阅处理独立只读任务。原来正在执行的任务继续由原客户端管理。")
+                Text(studio.isHome ? "唤醒后使用当前 ChatGPT 订阅对话，可语音管理 Codex 任务。" : "用当前 ChatGPT 订阅处理独立只读任务。原来正在执行的任务继续由原客户端管理。")
               case "agy":
-                Text("通过本机 agy 的计划模式连接，使用该客户端的 Google 账号与额度。第三方任务需在 Mac 上确认。")
+                Text(studio.isHome ? "本机识别和朗读。问题发给已登录的 Antigravity，沿用它的账号和额度。" : "通过本机 agy 的计划模式连接，使用该客户端的 Google 账号与额度。第三方任务需在 Mac 上确认。")
               default:
                 Text("通过标准输入输出连接本机 ACP 1 程序。只选择你信任的程序，它可能使用自己的工具和账号权限。")
               }
@@ -142,7 +142,7 @@ struct ConnectionsView: View {
             }
             HStack {
               Button("测试连接") { studio.probe(draft) }
-                .disabled(draft.validation != nil || studio.updating)
+                .disabled(draft.validation != nil || studio.updating || (studio.isHome && studio.listening))
               if studio.updating { ProgressView().controlSize(.small) }
               Text(studio.agentStatus.isEmpty ? "只检查连接，不提交任务" : studio.agentStatus)
                 .font(.caption).foregroundStyle(.secondary).lineLimit(2)

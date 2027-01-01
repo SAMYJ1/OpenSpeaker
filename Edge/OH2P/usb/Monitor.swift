@@ -181,6 +181,14 @@ final class Monitor: ObservableObject {
       caption = "会话中断，收发已撤销。请保留当前结果，不要重复断电。"
     case 138:
       caption = "本轮已结束。请在 Mac 确认实测结果，等待回切。"
+    case 151:
+      caption = "本次启动的系统升级脚本和夜间任务与家庭版一致。第 1 组仍保留原厂策略。"
+    case 152:
+      caption = "没有确认预期的更新策略。请勿把设备留在无人值守状态。"
+    case 153:
+      caption = "等待家庭版应用。无需输入口令，也无需按音箱按键。"
+    case 154:
+      caption = "音箱已与 Mac 自动连接。请用唤醒词直接对话。"
     case 139:
       caption = "本机等待中。先在 Mac 发起本次配对，再按面板提示操作。无需重启音箱。"
     case 140:

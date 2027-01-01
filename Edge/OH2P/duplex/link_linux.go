@@ -12,6 +12,7 @@ import (
 )
 
 type link struct {
+	room                                      *room
 	locks                                     *Interlock
 	dirty                                     bool
 	g                                         Gate
@@ -69,6 +70,15 @@ func (l *link) status(now time.Time) error {
 		if b {
 			data[31] |= 1 << i
 		}
+	}
+	if l.room != nil {
+		// The active microphone is chosen by the owner profile. Only the
+		// presence of a local wake can open the stream.
+		var out [StatusBytes + EvidenceBytes]byte
+		copy(out[:], data[:])
+		l.room.appendReport(now, &l.g, out[StatusBytes:])
+		l.dirty = false
+		return l.write('T', out[:])
 	}
 	if l.locks != nil {
 		var out [StatusBytes + EvidenceBytes]byte
@@ -158,6 +168,10 @@ func (l *link) start(ctx context.Context, s Sensors, q Packet) error {
 	return nil
 }
 func (l *link) edge(now time.Time, why Reason) error {
+	if l.room != nil {
+		l.room.edge(now, why)
+		l.dirty = true
+	}
 	if l.locks != nil {
 		l.locks.Edge(now, why)
 		l.dirty = true
@@ -183,6 +197,24 @@ func (l *link) observe(sample Sample) error {
 	if sample.At.IsZero() || sample.At.After(now) || now.Sub(sample.At) > SensorLimit {
 		l.end(now, Unknown)
 		return nil
+	}
+	if l.room != nil {
+		l.room.put(sample)
+		if sample.Facts.Veto() {
+			l.end(now, Muted)
+			return nil
+		}
+		if sample.Invalid == Settling && !sample.Facts.Clear() {
+			l.end(now, Unknown)
+			return nil
+		}
+		// After a real unmute we may only return to keyword recognition.
+		// All previous playback and uplink have already been discarded.
+		if l.g.muted && sample.Facts.Clear() && sample.Invalid == Settling {
+			l.g.Stop(now, Restored)
+			l.reason = Restored
+			l.dirty = true
+		}
 	}
 	if l.locks != nil {
 		if l.locks.Observe(sample.At, sample.Facts) {
@@ -294,9 +326,9 @@ func (l *link) frame(now time.Time) error {
 	}
 	return e
 }
-func readPeer(ctx context.Context, c net.Conn, ch chan<- Packet) {
+func readPeer(ctx context.Context, c net.Conn, ch chan<- Packet, daily bool) {
 	defer close(ch)
-	var d = Decoder{ToDevice: true}
+	var d = Decoder{ToDevice: true, daily: daily}
 	for {
 		q, e := d.Read(c)
 		if e != nil {
@@ -315,13 +347,27 @@ func readPeer(ctx context.Context, c net.Conn, ch chan<- Packet) {
 // The caller must establish and pin TLS before entering Run. The link has
 // a finite outer permit. A disconnected link never reconnects or rearms.
 func Run(parent context.Context, c net.Conn, s Sensors) error {
+	return run(parent, c, s, nil)
+}
+
+// RunHome keeps authenticated configuration separate from starting an
+// utterance. This entry point is linked only by the Home application.
+func RunHome(parent context.Context, c net.Conn, s Sensors) error {
+	if s.Independent {
+		return ErrProtocol
+	}
+	return run(parent, c, s, &room{origin: time.Now()})
+}
+
+func run(parent context.Context, c net.Conn, s Sensors, home *room) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	if s.Recheck == nil || s.Samples == nil || s.Edges == nil {
 		return ErrProtocol
 	}
 	now := time.Now()
-	l := &link{conn: c, heartbeat: now}
+	l := &link{conn: c, heartbeat: now, room: home}
+	l.enc.daily = home != nil
 	l.g.Stop(now, Settling)
 	if s.Independent {
 		l.locks = NewInterlock(now)
@@ -332,7 +378,7 @@ func Run(parent context.Context, c net.Conn, s Sensors) error {
 		return err
 	}
 	input := make(chan Packet, 16)
-	go readPeer(ctx, c, input)
+	go readPeer(ctx, c, input, home != nil)
 	poll := time.NewTicker(5 * time.Millisecond)
 	defer poll.Stop()
 	count := 0
@@ -405,6 +451,16 @@ func Run(parent context.Context, c net.Conn, s Sensors) error {
 		case 'H':
 			l.heartbeat = now
 		case 'A', 'B':
+			if home != nil {
+				if !home.configure(request) {
+					return ErrProtocol
+				}
+				if l.p != nil {
+					l.end(now, Ended)
+				}
+				l.dirty = true
+				break
+			}
 			if e := l.start(ctx, s, request); e != nil {
 				return e
 			}
@@ -425,6 +481,9 @@ func Run(parent context.Context, c net.Conn, s Sensors) error {
 			} else if request.Epoch > v.Epoch {
 				return ErrProtocol
 			}
+		}
+		if home != nil && l.p == nil && home.canStart(&l.g, now) {
+			l.beginStandby(ctx, s)
 		}
 		if e := l.frame(time.Now()); e != nil {
 			return e

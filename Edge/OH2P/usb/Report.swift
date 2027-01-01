@@ -8,7 +8,7 @@ struct Entry: Equatable, Identifiable {
   var seconds: String { String(format: "+%03d s", time) }
   var detailFault: Bool {
     (95...99).contains(code) || (114...117).contains(code) || (119...131).contains(code)
-      || [103, 104, 108, 109, 133, 134, 137, 140, 141, 144, 147, 149].contains(code)
+      || [103, 104, 108, 109, 133, 134, 137, 140, 141, 144, 147, 149, 152].contains(code)
   }
   var fault: Bool {
     detailFault || (49...60).contains(code) || (70...87).contains(code) || code == 89
@@ -76,6 +76,8 @@ struct Entry: Equatable, Identifiable {
     145: "本轮正常结束", 146: "已回到本机等待状态",
     147: "本轮未能确认禁麦条件", 148: "正在等待匹配的 Mac 邀请",
     149: "配对窗口关闭，未收到匹配邀请", 150: "已忽略本次开机使用过的邀请",
+    151: "家庭版的四项更新设置已核对", 152: "实际更新设置与家庭版不符",
+    153: "家庭版等待局域网连接", 154: "已连接到家庭版 Mac",
   ]
 }
 

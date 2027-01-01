@@ -36,6 +36,7 @@ target_cmd=./cmd/rc6
 case "${OPEN_SPEAKER_PILOT:-6}" in
   6) ;;
   7) tags="$tags oh2p_renew"; target_cmd=./cmd/rc7 ;;
+  8) tags="$tags oh2p_home"; target_cmd=./cmd/home ;;
   *) exit 2 ;;
 esac
 cd "$src"

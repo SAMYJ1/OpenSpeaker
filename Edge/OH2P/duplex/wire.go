@@ -25,10 +25,12 @@ type Packet struct {
 type Encoder struct {
 	ToDevice bool
 	seq      uint32
+	daily    bool
 }
 type Decoder struct {
 	ToDevice bool
 	seq      uint32
+	daily    bool
 }
 
 func size(k byte, toDevice bool) int {
@@ -78,7 +80,7 @@ func (d *Decoder) Read(r io.Reader) (Packet, error) {
 		return Packet{}, err
 	}
 	n := int(binary.BigEndian.Uint16(b[9:]))
-	if size(b[0], d.ToDevice) != n || d.seq >= 65536 || binary.BigEndian.Uint32(b[1:5]) != d.seq {
+	if size(b[0], d.ToDevice) != n || (!d.daily && d.seq >= 65536) || d.seq == ^uint32(0) || binary.BigEndian.Uint32(b[1:5]) != d.seq {
 		return Packet{}, ErrProtocol
 	}
 	p := Packet{b[0], binary.BigEndian.Uint32(b[5:9]), make([]byte, n)}
@@ -92,7 +94,7 @@ func (d *Decoder) Read(r io.Reader) (Packet, error) {
 	return p, nil
 }
 func (e *Encoder) Write(w io.Writer, p Packet) error {
-	if e.seq >= 65536 || !valid(p, e.ToDevice) {
+	if (!e.daily && e.seq >= 65536) || e.seq == ^uint32(0) || !valid(p, e.ToDevice) {
 		return ErrProtocol
 	}
 	b := make([]byte, 11+len(p.Data))
