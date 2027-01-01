@@ -6,14 +6,18 @@ struct Entry: Equatable, Identifiable {
   let code: Int
   var label: String { Self.names[code] ?? "不可识别" }
   var seconds: String { String(format: "+%03d s", time) }
+  var detailFault: Bool {
+    (95...99).contains(code) || (114...117).contains(code) || (119...131).contains(code)
+      || [103, 104, 108, 109, 133].contains(code)
+  }
   var fault: Bool {
-    (49...60).contains(code) || (70...87).contains(code) || code == 89
+    detailFault || (49...60).contains(code) || (70...87).contains(code) || code == 89
       || [
         9, 11, 12, 13, 14, 15, 17, 19, 21, 26, 27, 28, 29, 30, 33, 34,
         35, 37, 39, 41, 43, 45, 47, 63,
       ].contains(code)
   }
-  var wait: Bool { [20, 22, 23, 24].contains(code) }
+  var wait: Bool { [20, 22, 23, 24, 118].contains(code) }
   static let names: [Int: String] = [
     1: "USB 诊断接口准备就绪", 2: "进入 S99 状态服务", 3: "诊断主程序已启动",
     4: "开始交叉核对启动分区", 5: "启动参数指明了系统分区名", 6: "启动参数给出了分区编号",
@@ -43,12 +47,26 @@ struct Entry: Equatable, Identifiable {
     70: "挂载对象只是文件系统的子目录", 71: "检查对象仍是启动用的 rootfs",
     72: "检查对象是内存文件系统", 73: "检查对象是 UBIFS", 74: "检查对象是 ext 系列文件系统",
     75: "检查对象是另一层覆盖文件系统", 76: "文件系统类型不在支持范围内",
-    77: "挂载点标为可写", 78: "挂载点的只读标志不明确", 79: "超级块标为可写", 80: "超级块的只读标志不明确",
+    77: "挂载点标志为 rw", 78: "挂载点的只读标志不明确", 79: "超级块标为可写", 80: "超级块的只读标志不明确",
     81: "覆盖层目录组合无法确认", 82: "多条根挂载记录无法消除歧义",
     83: "无法取得打开目录的内核信息", 84: "打开目录与挂载表的编号不符",
     85: "实际文件系统类型与挂载表不符", 86: "实际设备号与挂载表不符",
-    87: "内核未确认该目录只读", 88: "目录身份与内核记录一致", 89: "无法只读打开待核对目录",
+    87: "目录只读位及补充证据不足", 88: "目录身份与内核记录一致", 89: "无法只读打开待核对目录",
     90: "文件系统类型为 SquashFS", 91: "挂载点标为只读", 92: "超级块标为只读", 93: "挂载了完整文件系统的根目录",
+    94: "开始复核挂载点与超级块的不同标志", 95: "当前布局不适用混合标志复核",
+    96: "未取得根目录挂载汇总", 97: "挂载汇总有歧义或损坏", 98: "挂载汇总的来源或类型不一致",
+    99: "挂载汇总未确认只读", 100: "内核挂载汇总为只读",
+    101: "目录只读位已设置", 102: "目录只读位未设置", 103: "内核权限查询报告可写",
+    104: "内核权限查询没有确认只读", 105: "内核确认文件系统只读（EROFS）", 106: "实际只读状态复核通过",
+    107: "挂载来源与 MTD 设备号匹配", 108: "实际块设备不属于预期的 MTD 类型", 109: "挂载源名称与设备编号不符",
+    110: "分区表确认唯一的 40 MiB system0", 111: "内核设备名、容量和设备号匹配",
+    112: "连接前再次检查身份和网络", 113: "开始观察前再次检查系统身份",
+    114: "音箱型号、版本或发布通道不匹配", 115: "系统构建目标不匹配", 116: "无法读取原厂音频组件", 117: "原厂音频组件摘要不一致",
+    118: "状态目录类型不符，正在等待", 119: "未能安全读取许可文件", 120: "临时许可格式或地址异常",
+    121: "设备端临时身份无法加载", 122: "设备证书名称或有效期不匹配", 123: "本轮信任证书无法加载",
+    124: "Mac 身份记录缺失或不匹配", 125: "TLS 握手超时", 126: "对端证书验证失败", 127: "协议或对端身份不匹配",
+    128: "内核状态监听器无法创建", 129: "无法监听音频状态目录", 130: "状态事件流失效或中断", 131: "本轮没有取得采样",
+    132: "部分音频状态未知，仍禁止收音", 133: "本轮许可在复核时失效或变化",
   ]
 }
 
@@ -98,19 +116,58 @@ struct Timeline {
   private(set) var second: Int?
   private(set) var expected = 0
   var complete: Bool { expected > 0 && rows.count == expected }
+  var effectiveReview: Bool { rows.contains { $0.code == 94 } }
+  func isFault(_ entry: Entry) -> Bool {
+    if entry.code == 77 && effectiveReview { return false }
+    return entry.fault
+  }
+  var incompleteSensors: Bool { rows.contains { $0.code == 132 } }
+  var reviewDetails: [MountDetail] {
+    guard complete && effectiveReview else { return [] }
+    let codes = Set(rows.map(\.code))
+    let ambiguous = !codes.isDisjoint(with: [
+      52, 63, 78, 79, 80, 82, 83, 84, 85, 86, 87, 89, 95, 96, 97, 98, 99, 103, 104,
+    ])
+    let summaryInvalid = !codes.isDisjoint(with: [96, 97, 98, 99])
+    let policyDenied = !codes.isDisjoint(with: [103, 104])
+    return [
+      MountDetail(
+        title: "目录只读位", value: codes.contains(102) ? "未设置" : codes.contains(101) ? "已设置" : "待核验",
+        warning: codes.contains(102) && ambiguous),
+      MountDetail(
+        title: "挂载汇总", value: summaryInvalid ? "不符" : codes.contains(100) ? "只读" : "待核验",
+        warning: summaryInvalid),
+      MountDetail(
+        title: "内核权限查询", value: policyDenied ? "未通过" : codes.contains(105) ? "只读 EROFS" : "待核验",
+        warning: policyDenied),
+      MountDetail(
+        title: "实际只读", value: ambiguous ? "未通过" : codes.contains(106) ? "已确认" : "待核验",
+        warning: ambiguous),
+      MountDetail(
+        title: "系统分区",
+        value: codes.contains(12) || codes.contains(63)
+          ? "未确认" : codes.contains(10) ? "第 0 组" : "待核验",
+        warning: codes.contains(12) || codes.contains(63)),
+    ]
+  }
   var diagnosis: Entry? {
     // A late second page can arrive first. Until the set is complete, do
     // not label a missed or failed stage. Keep the specific failure visible
     // when it is followed by a compatibility code (14, 12, 28 or 43).
     guard complete else { return nil }
+    if rows.last?.fault == true, let specific = rows.first(where: { $0.detailFault }) {
+      return specific
+    }
     if rows.last?.fault == true,
-      let specific = rows.first(where: { (70...87).contains($0.code) || $0.code == 89 })
+      let specific = rows.first(where: {
+        ((70...87).contains($0.code) || $0.code == 89) && isFault($0)
+      })
     {
       return specific
     }
     let relevant =
-      rows.last(where: { $0.fault && ![12, 14, 28, 43].contains($0.code) })
-      ?? rows.last(where: { $0.fault && ![12, 43].contains($0.code) })
+      rows.last(where: { isFault($0) && ![12, 14, 28, 43].contains($0.code) })
+      ?? rows.last(where: { isFault($0) && ![12, 43].contains($0.code) })
     if let relevant, rows.last?.fault == true { return relevant }
     if let last = rows.last, [26, 46].contains(last.code),
       let waiting = rows.last(where: { $0.wait })
@@ -176,7 +233,7 @@ struct MountDetail: Equatable {
           (71, "rootfs", true), (72, "内存文件系统", true), (73, "UBIFS", true), (74, "ext 系列", true),
           (75, "覆盖层", true), (76, "不支持", true), (90, "SquashFS", false),
         ]),
-      detail("挂载点", [(77, "可写", true), (78, "标志异常", true), (91, "只读", false)]),
+      detail("挂载点", [(77, "标志 rw", !seen.contains(106)), (78, "标志异常", true), (91, "只读", false)]),
       detail("超级块", [(79, "可写", true), (80, "标志异常", true), (92, "只读", false)]),
     ]
   }

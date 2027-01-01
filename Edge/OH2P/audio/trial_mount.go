@@ -6,7 +6,9 @@ import "strings"
 
 // Only categories enter the USB timeline. Neither mount sources nor options
 // can become messages. Check all four conditions even on an early failure.
-func immutableLayer(point, root, kind, mountOpts, superOpts string) bool {
+// Return the attachment mode for further proof, not a verdict. A read-only
+// superblock is mandatory for both modes.
+func layerMode(point, root, kind, mountOpts, superOpts string) checkpoint {
 	if point == "/rom" {
 		note(inspectROM)
 	} else {
@@ -37,7 +39,10 @@ func immutableLayer(point, root, kind, mountOpts, superOpts string) bool {
 	super := accessMode(superOpts, superReadOnly, superWritable, superFlagsInvalid)
 	note(mount)
 	note(super)
-	return root == "/" && kind == "squashfs" && mount == mountReadOnly && super == superReadOnly
+	if root != "/" || kind != "squashfs" || super != superReadOnly || mount == mountFlagsInvalid {
+		return 0
+	}
+	return mount
 }
 
 func accessMode(options string, ro, rw, unknown checkpoint) checkpoint {
@@ -70,6 +75,7 @@ type openedMount struct {
 	id, device string
 	fs         uint32
 	readOnly   bool
+	access     checkpoint
 }
 
 const (
@@ -78,11 +84,13 @@ const (
 )
 
 type mountIdentity struct {
-	number, rootID, romID, bootID, rootDevice string
+	number, rootID, romID, bootID, rootDevice, source string
+	attachment                                        checkpoint
+	directoryRO                                       bool
 }
 type slotGuard struct {
 	first   mountIdentity
-	inspect func(string) (openedMount, checkpoint)
+	inspect func(string, bool) (openedMount, checkpoint)
 }
 
 type mountRow struct {
@@ -151,30 +159,27 @@ func systemRows(raw string) (root, rom mountRow, bootID string, ok bool) {
 
 // A mount table entry is insufficient unless a read-only directory handle
 // resolves to the same mount ID, device and expected kernel filesystem.
-func (g *slotGuard) corroborate(row mountRow, kind uint32) bool {
+func (g *slotGuard) corroborate(row mountRow, kind uint32, query bool) (openedMount, bool) {
 	if g.inspect == nil {
-		return rejectSlot(descriptorUnavailable)
+		return openedMount{}, rejectSlot(descriptorUnavailable)
 	}
-	d, err := g.inspect(row.point)
+	d, err := g.inspect(row.point, query)
 	if err != 0 {
-		return rejectSlot(err)
+		return openedMount{}, rejectSlot(err)
 	}
 	if d.id == "" || d.id != row.id {
-		return rejectSlot(descriptorMountMismatch)
+		return openedMount{}, rejectSlot(descriptorMountMismatch)
 	}
 	if d.fs != kind {
-		return rejectSlot(descriptorFSMismatch)
+		return openedMount{}, rejectSlot(descriptorFSMismatch)
 	}
 	if d.device == "" || d.device != row.dev {
-		return rejectSlot(descriptorDeviceMismatch)
+		return openedMount{}, rejectSlot(descriptorDeviceMismatch)
 	}
-	if kind == squashMagic && !d.readOnly {
-		return rejectSlot(descriptorNotReadOnly)
-	}
-	return true
+	return d, true
 }
 
-func (g *slotGuard) mountedSystem(raw string) (mountIdentity, bool) {
+func (g *slotGuard) mountedSystem(raw string, read func(string) string) (mountIdentity, bool) {
 	note(mountAudit)
 	root, rom, bootID, ok := systemRows(raw)
 	if !ok {
@@ -193,21 +198,55 @@ func (g *slotGuard) mountedSystem(raw string) (mountIdentity, bool) {
 		}
 		base = rom
 	}
-	if !immutableLayer(base.point, base.root, base.kind, base.flags, base.super) {
+	mode := layerMode(base.point, base.root, base.kind, base.flags, base.super)
+	if mode == 0 {
 		return mountIdentity{}, rejectSlot(mountNotImmutable)
 	}
 	if !overlay && rom.id != "" {
 		return mountIdentity{}, rejectSlot(mountAmbiguous)
 	}
+	mixed := mode == mountWritable
+	if mixed {
+		note(checkingEffective)
+		// Limit the additional proof to the observed, unstacked direct root.
+		if overlay || bootID != "" || base.point != "/" {
+			note(mixedUnsupported)
+			return mountIdentity{}, rejectSlot(mountNotImmutable)
+		}
+	}
 	minor, found := strings.CutPrefix(base.dev, "31:")
-	if !found || !indexOK(minor) || (base.source != "/dev/root" && base.source != "/dev/mtdblock"+minor) {
+	if !found || !indexOK(minor) {
+		note(mountMajorUnsupported)
 		return mountIdentity{}, rejectSlot(mountDeviceConflict)
 	}
-	if overlay && !g.corroborate(root, overlayMagic) {
+	if base.source != "/dev/root" && base.source != "/dev/mtdblock"+minor {
+		note(mountSourceUnexpected)
+		return mountIdentity{}, rejectSlot(mountDeviceConflict)
+	}
+	note(mountNumberReady)
+	if overlay {
+		if _, ok := g.corroborate(root, overlayMagic, false); !ok {
+			return mountIdentity{}, false
+		}
+	}
+	d, ok := g.corroborate(base, squashMagic, mixed)
+	if !ok {
 		return mountIdentity{}, false
 	}
-	if !g.corroborate(base, squashMagic) {
-		return mountIdentity{}, false
+	if d.readOnly {
+		note(descriptorROFlag)
+	} else {
+		note(descriptorNoROFlag)
+	}
+	if mixed {
+		if !effectiveRootOnly(base, d, read("/proc/self/mounts")) {
+			if !d.readOnly {
+				note(descriptorNotReadOnly)
+			}
+			return mountIdentity{}, rejectSlot(mountNotImmutable)
+		}
+	} else if mode != mountReadOnly || !d.readOnly {
+		return mountIdentity{}, rejectSlot(descriptorNotReadOnly)
 	}
 	note(descriptorConfirmed)
 	if overlay {
@@ -215,7 +254,7 @@ func (g *slotGuard) mountedSystem(raw string) (mountIdentity, bool) {
 	} else {
 		note(directConfirmed)
 	}
-	return mountIdentity{number: minor, rootID: root.id, romID: rom.id, bootID: bootID, rootDevice: root.dev}, true
+	return mountIdentity{number: minor, rootID: root.id, romID: rom.id, bootID: bootID, rootDevice: root.dev, source: base.source, attachment: mode, directoryRO: d.readOnly}, true
 }
 
 // /proc/self/fdinfo is consumed in-process. Only a comparison result is

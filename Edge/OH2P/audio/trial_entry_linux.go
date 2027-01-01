@@ -23,7 +23,7 @@ func (g *slotGuard) matchedSystem() bool {
 		return false
 	}
 	note(slotOK)
-	if !staticMatch(readStatic) {
+	if !checkTrialFiles(readStatic) {
 		note(profileMismatch)
 		return false
 	}
@@ -51,7 +51,13 @@ func runTrial(ctx context.Context, dir string, check func() bool, collect func(c
 		return denied
 	}
 	note(identityOK)
-	if permit != p || !check() || !localReady(p) {
+	note(checkingBeforeDial)
+	if permit != p {
+		note(credentialRecheckFailed)
+		note(recheckFailed)
+		return denied
+	}
+	if !check() || !localReady(p) {
 		note(recheckFailed)
 		return denied
 	}
@@ -74,6 +80,7 @@ func Main() {
 	guard := slotGuard{inspect: inspectDirectory}
 	check := guard.matchedSystem
 	err := runTrial(ctx, grantRoot, check, func(ctx context.Context, w io.Writer) error {
+		note(checkingAfterTLS)
 		if !check() {
 			note(recheckFailed)
 			return denied

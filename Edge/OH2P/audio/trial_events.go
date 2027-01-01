@@ -106,11 +106,51 @@ const (
 	mountReadOnly            checkpoint = 91
 	superReadOnly            checkpoint = 92
 	volumeRoot               checkpoint = 93
+	checkingEffective        checkpoint = 94
+	mixedUnsupported         checkpoint = 95
+	summaryUnavailable       checkpoint = 96
+	summaryAmbiguous         checkpoint = 97
+	summaryWrongSource       checkpoint = 98
+	summaryNotReadOnly       checkpoint = 99
+	summaryReadOnly          checkpoint = 100
+	descriptorROFlag         checkpoint = 101
+	descriptorNoROFlag       checkpoint = 102
+	accessWritable           checkpoint = 103
+	accessUnconfirmed        checkpoint = 104
+	accessReadOnly           checkpoint = 105
+	effectiveConfirmed       checkpoint = 106
+	mountNumberReady         checkpoint = 107
+	mountMajorUnsupported    checkpoint = 108
+	mountSourceUnexpected    checkpoint = 109
+	tableOK                  checkpoint = 110
+	sysOK                    checkpoint = 111
+	checkingBeforeDial       checkpoint = 112
+	checkingAfterTLS         checkpoint = 113
+	releaseMismatch          checkpoint = 114
+	targetMismatch           checkpoint = 115
+	profileReadFailed        checkpoint = 116
+	profileHashMismatch      checkpoint = 117
+	statusDirNotDirectory    checkpoint = 118
+	permitUnavailable        checkpoint = 119
+	permitMalformed          checkpoint = 120
+	localPairInvalid         checkpoint = 121
+	localPairMismatch        checkpoint = 122
+	issuerMissing            checkpoint = 123
+	peerPinInvalid           checkpoint = 124
+	handshakeTimeout         checkpoint = 125
+	certificateFailed        checkpoint = 126
+	negotiatedMismatch       checkpoint = 127
+	watchInitFailed          checkpoint = 128
+	watchBindFailed          checkpoint = 129
+	markerStreamLost         checkpoint = 130
+	noSamplesSeen            checkpoint = 131
+	statusIncomplete         checkpoint = 132
+	credentialRecheckFailed  checkpoint = 133
 )
 
 type eventHistory struct {
 	mu      sync.Mutex
-	seen    [volumeRoot + 1]bool
+	seen    [credentialRecheckFailed + 1]bool
 	written int
 	save    func(checkpoint)
 }

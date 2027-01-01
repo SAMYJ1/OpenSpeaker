@@ -47,6 +47,9 @@ func sameLAN(endpoint string, addrs []net.Addr) bool {
 func localReady(p grant) bool {
 	st, err := os.Lstat("/tmp/mipns")
 	if err != nil || !st.IsDir() {
+		if err == nil {
+			note(statusDirNotDirectory)
+		}
 		note(waitDirectory)
 		return false
 	}

@@ -3,8 +3,8 @@ import Foundation
 @main
 struct ReaderTests {
   @MainActor static func main() throws {
-    guard Set(Entry.names.keys) == Set(1...93) else {
-      print("FAIL: RC4 step labels missing")
+    guard Set(Entry.names.keys) == Set(1...133) else {
+      print("FAIL: RC5 step labels missing")
       exit(1)
     }
     for n in [9, 19, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 63] {
@@ -48,7 +48,67 @@ struct ReaderTests {
       "rc4-tls": 37,
       "rc4-timeout": 26,
     ]
-    precondition(demo.count == expected.count + rc3.count + rc4.count)
+    let rc5 = [
+      "rc5-active": 44,
+      "rc5-mixed-other": 56,
+      "rc5-delayed": 44,
+      "rc5-mixed-overlay": 95,
+      "rc5-mixed-short": 57,
+      "rc5-mixed-no-sys": 58,
+      "rc5-wrong-version": 114,
+      "rc5-wrong-target": 115,
+      "rc5-missing-profile": 116,
+      "rc5-mixed-file": 117,
+      "rc5-mixed-bad-permit": 120,
+      "rc5-bad-pin": 124,
+      "rc5-bad-credentials": 121,
+      "rc5-wrongready": 39,
+      "rc5-tls": 126,
+      "rc5-tlsdelay": 125,
+      "rc5-disconnect": 43,
+      "rc4-baseline": 77,
+    ]
+    precondition(demo.count == expected.count + rc3.count + rc4.count + rc5.count)
+    for (id, code) in rc5 {
+      guard let scene = demo.first(where: { $0.id == id }), let t = scene.timeline,
+        t.diagnosis?.code == code
+      else {
+        print("FAIL: RC5 diagnosis in", id)
+        exit(1)
+      }
+      let model = Monitor()
+      for packet in scene.packets { model.consume(64, packet) }
+      guard model.status == 64 && model.timeline.complete && model.heading == Entry.names[code]
+      else {
+        print("FAIL: RC5 display", id)
+        exit(2)
+      }
+      if id == "rc4-baseline" {
+        precondition(!t.effectiveReview && t.reviewDetails.isEmpty && t.mountDetails[3].warning)
+      }
+      if id == "rc5-active" || id == "rc5-delayed" {
+        precondition(
+          t.rows.count >= 36 && t.rows.contains { $0.code == 106 } && t.incompleteSensors)
+        precondition(t.reviewDetails.map { $0.value } == ["未设置", "只读", "只读 EROFS", "已确认", "第 0 组"])
+        precondition(
+          !t.reviewDetails.contains { $0.warning } && !t.mountDetails.contains { $0.warning })
+        precondition(model.subtitle.contains("未知"))
+        let final = scene.packets.compactMap { Report($0) }.filter { $0.total == t.rows.count }
+        let last = final.filter { $0.entries.first?.id == 32 }
+        precondition(last.count >= 2)
+        var partial = Timeline()
+        for page in last { precondition(partial.accept(page)) }
+        precondition(!partial.complete && partial.reviewDetails.isEmpty && partial.diagnosis == nil)
+        var mixed = Timeline()
+        for page in final.sorted(by: { $0.second < $1.second }) { precondition(mixed.accept(page)) }
+        precondition(
+          mixed.complete && mixed.diagnosis?.code == 44 && mixed.rows.count == t.rows.count)
+      }
+      if id == "rc5-mixed-other" {
+        precondition(t.reviewDetails[3].value == "已确认" && t.reviewDetails[4].warning)
+      }
+      if id == "rc5-mixed-overlay" { precondition(t.reviewDetails[3].warning) }
+    }
     for (id, code) in rc4 {
       guard let scene = demo.first(where: { $0.id == id }), let t = scene.timeline, t.complete,
         t.diagnosis?.code == code

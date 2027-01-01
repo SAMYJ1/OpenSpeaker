@@ -26,7 +26,7 @@ func readSlotField(name string) string {
 
 // Both lookups refer to the same, still-open directory. Refuse symlinks.
 // The kernel publishes a 32-bit encoded dev_t to user space on this target.
-func inspectDirectory(point string) (openedMount, checkpoint) {
+func inspectDirectory(point string, query bool) (openedMount, checkpoint) {
 	if point != "/" && point != "/rom" {
 		return openedMount{}, directoryUnavailable
 	}
@@ -48,10 +48,24 @@ func inspectDirectory(point string) (openedMount, checkpoint) {
 	major := dev >> 8 & 0xfff
 	minor := dev&0xff | (dev>>12)&0xfff00
 	const statReadOnly = 1
+	var access checkpoint
+	if query && point == "/" && uint32(fs.Type) == squashMagic {
+		// A permission inquiry on the same open directory; no writable file
+		// handle, test file, filesystem mutation or path supplied by the host.
+		const writePermission = 2
+		switch syscall.Faccessat(fd, ".", writePermission, 0) {
+		case syscall.EROFS:
+			access = accessReadOnly
+		case nil:
+			access = accessWritable
+		default:
+			access = accessUnconfirmed
+		}
+	}
 	return openedMount{
 		id:       id,
 		device:   strconv.FormatUint(major, 10) + ":" + strconv.FormatUint(minor, 10),
 		fs:       uint32(fs.Type),
-		readOnly: fs.Flags&statReadOnly != 0,
+		readOnly: fs.Flags&statReadOnly != 0, access: access,
 	}, 0
 }

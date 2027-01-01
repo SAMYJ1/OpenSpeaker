@@ -178,6 +178,7 @@ func observe(parent context.Context, w io.Writer, edges <-chan indicator, sample
 		case <-deadline.C:
 			cancel()
 			if received == 0 {
+				note(noSamplesSeen)
 				return errObservation
 			}
 			return o.emit(complete, nil)
@@ -185,6 +186,7 @@ func observe(parent context.Context, w io.Writer, edges <-chan indicator, sample
 			queryNow()
 		case event, ok := <-edges:
 			if !ok || (event != micStop && event != micChanged && event != factoryWake && event != voicePolicy) {
+				note(markerStreamLost)
 				_ = o.emit(gap, nil)
 				return errObservation
 			}
@@ -192,6 +194,9 @@ func observe(parent context.Context, w io.Writer, edges <-chan indicator, sample
 				return err
 			}
 		case r := <-samples:
+			if r.Mic < 0 || r.Mark < 0 || r.Led < 0 {
+				note(statusIncomplete)
+			}
 			received++
 			inFlight = false
 			if err := o.emit(readout, &r); err != nil {

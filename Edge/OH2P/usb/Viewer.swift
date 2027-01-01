@@ -3,13 +3,28 @@ import SwiftUI
 
 struct Readout: View {
   @ObservedObject var model: Monitor
+  private func detailRow(_ items: [MountDetail]) -> some View {
+    HStack(spacing: 10) {
+      ForEach(items, id: \.title) { item in
+        VStack(alignment: .leading, spacing: 3) {
+          Text(item.title).font(.caption).foregroundStyle(.secondary)
+          Text(item.value).font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(
+              item.warning ? Color.orange : (item.value == "已确认" ? Color.teal : Color.primary)
+            )
+            .lineLimit(1).minimumScaleFactor(0.81)
+        }.frame(maxWidth: .infinity, alignment: .leading).accessibilityElement(children: .combine)
+      }
+    }
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
       HStack {
         Image(systemName: "cable.connector").font(.system(size: 19, weight: .semibold))
           .foregroundStyle(.teal)
         Text("启动诊断").font(.title2.weight(.semibold))
-        Text("OH2P · RC4").font(.caption.monospaced().weight(.medium)).foregroundStyle(.secondary)
+        Text("OH2P · RC5").font(.caption.monospaced().weight(.medium)).foregroundStyle(.secondary)
         Spacer()
         Picker("来源", selection: Binding(get: { model.mode }, set: { model.select($0) })) {
           Text("真实 USB").tag(Mode.live)
@@ -51,15 +66,11 @@ struct Readout: View {
       .padding(17)
       .background(model.color.opacity(0.085), in: RoundedRectangle(cornerRadius: 14))
       if !model.timeline.mountDetails.isEmpty {
-        HStack(spacing: 10) {
-          ForEach(model.timeline.mountDetails, id: \.title) { item in
-            VStack(alignment: .leading, spacing: 4) {
-              Text(item.title).font(.caption).foregroundStyle(.secondary)
-              Text(item.value).font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(item.warning ? Color.orange : Color.primary)
-                .lineLimit(1).minimumScaleFactor(0.82)
-            }.frame(maxWidth: .infinity, alignment: .leading).accessibilityElement(
-              children: .combine)
+        VStack(spacing: 10) {
+          detailRow(model.timeline.mountDetails)
+          if !model.timeline.reviewDetails.isEmpty {
+            Divider()
+            detailRow(model.timeline.reviewDetails)
           }
         }.padding(.horizontal, 15).padding(.vertical, 11)
           .background(
@@ -106,12 +117,13 @@ struct Readout: View {
                     Text(e.seconds).font(.system(.callout, design: .monospaced)).foregroundStyle(
                       .secondary)
                     Image(
-                      systemName: e.fault
+                      systemName: model.timeline.isFault(e) || e.code == 132
                         ? "exclamationmark.circle.fill"
                         : (e.wait ? "clock.fill" : "checkmark.circle.fill")
                     )
                     .foregroundStyle(
-                      e.fault ? Color.orange : (e.wait ? Color.secondary : Color.teal))
+                      model.timeline.isFault(e) || e.code == 132
+                        ? Color.orange : (e.wait ? Color.secondary : Color.teal))
                     Text(e.label).font(.system(size: 13.5, weight: .medium)).lineLimit(nil)
                     Spacer()
                     Text(String(format: "%02d", e.code)).font(.caption.monospacedDigit())
@@ -160,11 +172,11 @@ struct BootViewer: App {
     }
   }
   var body: some Scene {
-    Window("OpenSpeaker · RC4 USB 启动诊断", id: "startup") {
+    Window("OpenSpeaker · RC5 USB 启动诊断", id: "startup") {
       Readout(model: model)
         .onAppear { model.select(.live) }
         .onDisappear { model.pauseIfLive() }
-    }.defaultSize(width: 710, height: 710).windowResizability(.contentMinSize)
+    }.defaultSize(width: 710, height: 754).windowResizability(.contentMinSize)
   }
 }
 extension Monitor {

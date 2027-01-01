@@ -141,7 +141,7 @@ func overlayLayout(source, options string) bool {
 
 func (g *slotGuard) confirm(id string, read func(string) string) bool {
 	const path = "/proc/self/mountinfo"
-	first, ok := g.mountedSystem(read(path))
+	first, ok := g.mountedSystem(read(path), read)
 	num := first.number
 	if !ok {
 		return false
@@ -152,6 +152,7 @@ func (g *slotGuard) confirm(id string, read func(string) string) bool {
 	if !tableConfirms(num, read("/proc/mtd")) {
 		return false
 	}
+	note(tableOK)
 	sys := "/sys/class/mtd/mtd" + num + "/"
 	name, size, dev := read(sys+"name"), read(sys+"size"), read("/sys/class/block/mtdblock"+num+"/dev")
 	switch {
@@ -164,7 +165,8 @@ func (g *slotGuard) confirm(id string, read func(string) string) bool {
 	case dev != "31:"+num:
 		return rejectSlot(sysWrongDevice)
 	}
-	after, ok := g.mountedSystem(read(path))
+	note(sysOK)
+	after, ok := g.mountedSystem(read(path), read)
 	if !ok || after != first || (g.first.number != "" && g.first != first) {
 		return rejectSlot(slotChanged)
 	}

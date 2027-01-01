@@ -59,12 +59,18 @@ func readGrant(dir string) (grant, error) {
 	var p grant
 	f, err := os.Lstat(dir)
 	if err != nil || !f.IsDir() || f.Mode().Perm()&0077 != 0 {
+		note(permitUnavailable)
 		return p, denied
 	}
 	raw := readPrivate(filepath.Join(dir, "permit.json"))
+	if len(raw) == 0 {
+		note(permitUnavailable)
+		return grant{}, denied
+	}
 	m := object(raw)
 	if len(m) != 3 || m["endpoint"] == nil || m["not_before"] == nil || m["not_after"] == nil ||
 		json.Unmarshal(raw, &p) != nil || !p.wellFormed() {
+		note(permitMalformed)
 		return grant{}, denied
 	}
 	return p, nil
@@ -77,24 +83,31 @@ func (g grant) matches(cert *x509.Certificate) bool {
 func config(dir string, now time.Time) (grant, *tls.Config, error) {
 	p, err := readGrant(dir)
 	if err != nil || !p.valid(now) {
+		if err == nil {
+			note(credentialRecheckFailed)
+		}
 		return grant{}, nil, denied
 	}
 	read := func(s string) []byte { return readPrivate(filepath.Join(dir, s)) }
 	cert, e := tls.X509KeyPair(read("device.pem"), read("device.key"))
 	if e != nil {
+		note(localPairInvalid)
 		return grant{}, nil, denied
 	}
 	leaf, e := x509.ParseCertificate(cert.Certificate[0])
 	if e != nil || !p.matches(leaf) || leaf.VerifyHostname("device.openspeaker.local") != nil {
+		note(localPairMismatch)
 		return grant{}, nil, denied
 	}
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(read("ca.pem")) {
+		note(issuerMissing)
 		return grant{}, nil, denied
 	}
 	pin := read("host.der")
 	peer, e := x509.ParseCertificate(pin)
 	if e != nil || !p.matches(peer) || peer.VerifyHostname("host.openspeaker.local") != nil {
+		note(peerPinInvalid)
 		return grant{}, nil, denied
 	}
 	cfg := &tls.Config{
@@ -102,6 +115,7 @@ func config(dir string, now time.Time) (grant, *tls.Config, error) {
 		ServerName: "host.openspeaker.local", NextProtos: []string{diagProtocol},
 		VerifyConnection: func(state tls.ConnectionState) error {
 			if state.NegotiatedProtocol != diagProtocol || len(state.PeerCertificates) == 0 || !bytes.Equal(state.PeerCertificates[0].Raw, pin) {
+				note(negotiatedMismatch)
 				return denied
 			}
 			return nil
@@ -147,7 +161,19 @@ func sendOnce(parent context.Context, p grant, cfg *tls.Config, collect func(con
 	onCancel := context.AfterFunc(ctx, func() { _ = raw.Close() })
 	defer onCancel()
 	conn := tls.Client(raw, cfg)
-	if conn.SetDeadline(time.Now().Add(3*time.Second)) != nil || conn.HandshakeContext(ctx) != nil {
+	if conn.SetDeadline(time.Now().Add(3*time.Second)) != nil {
+		note(tlsFailed)
+		return denied
+	}
+	if err := conn.HandshakeContext(ctx); err != nil {
+		var ve *tls.CertificateVerificationError
+		var ne net.Error
+		switch {
+		case errors.As(err, &ve):
+			note(certificateFailed)
+		case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()):
+			note(handshakeTimeout)
+		}
 		note(tlsFailed)
 		return denied
 	}

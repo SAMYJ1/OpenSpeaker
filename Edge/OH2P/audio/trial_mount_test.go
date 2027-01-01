@@ -93,19 +93,19 @@ func TestBootLayerHasExactlyOneVisibleSystem(t *testing.T) {
 }
 
 func fixtureGuard(overlay bool) slotGuard {
-	return slotGuard{inspect: func(point string) (openedMount, checkpoint) {
+	return slotGuard{inspect: func(point string, _ bool) (openedMount, checkpoint) {
 		if point == "/" && overlay {
-			return openedMount{"41", "0:35", overlayMagic, false}, 0
+			return openedMount{id: "41", device: "0:35", fs: overlayMagic, readOnly: false}, 0
 		}
 		if (point == "/rom") != overlay {
 			return openedMount{}, directoryUnavailable
 		}
-		return openedMount{"32", "31:8", squashMagic, true}, 0
+		return openedMount{id: "32", device: "31:8", fs: squashMagic, readOnly: true}, 0
 	}}
 }
 
 func TestDirectoryCorroboration(t *testing.T) {
-	good := openedMount{"32", "31:8", squashMagic, true}
+	good := openedMount{id: "32", device: "31:8", fs: squashMagic, readOnly: true}
 	for _, tc := range []struct {
 		fd              openedMount
 		errno, expected checkpoint
@@ -113,13 +113,13 @@ func TestDirectoryCorroboration(t *testing.T) {
 		{good, 0, descriptorConfirmed},
 		{openedMount{}, directoryUnavailable, directoryUnavailable},
 		{openedMount{}, descriptorUnavailable, descriptorUnavailable},
-		{openedMount{"5", "31:8", squashMagic, true}, 0, descriptorMountMismatch},
-		{openedMount{"32", "31:9", squashMagic, true}, 0, descriptorDeviceMismatch},
-		{openedMount{"32", "31:8", 0x01021994, true}, 0, descriptorFSMismatch},
-		{openedMount{"32", "31:8", squashMagic, false}, 0, descriptorNotReadOnly},
+		{openedMount{id: "5", device: "31:8", fs: squashMagic, readOnly: true}, 0, descriptorMountMismatch},
+		{openedMount{id: "32", device: "31:9", fs: squashMagic, readOnly: true}, 0, descriptorDeviceMismatch},
+		{openedMount{id: "32", device: "31:8", fs: 0x01021994, readOnly: true}, 0, descriptorFSMismatch},
+		{openedMount{id: "32", device: "31:8", fs: squashMagic, readOnly: false}, 0, descriptorNotReadOnly},
 	} {
 		src := slotFixture()
-		g := slotGuard{inspect: func(q string) (openedMount, checkpoint) {
+		g := slotGuard{inspect: func(q string, _ bool) (openedMount, checkpoint) {
 			if q != "/" {
 				t.Fatal("unexpected directory")
 			}

@@ -65,10 +65,12 @@ func processMarkers(data []byte, write func(indicator) bool) bool {
 func markerWatch(ctx context.Context, folder string) (<-chan indicator, error) {
 	fd, e := syscall.InotifyInit1(syscall.IN_CLOEXEC | syscall.IN_NONBLOCK)
 	if e != nil {
+		note(watchInitFailed)
 		return nil, errObservation
 	}
 	_, e = syscall.InotifyAddWatch(fd, folder, syscall.IN_ONLYDIR|syscall.IN_DONT_FOLLOW|syscall.IN_CREATE|syscall.IN_DELETE|syscall.IN_CLOSE_WRITE|syscall.IN_MOVED_TO|syscall.IN_MOVED_FROM|syscall.IN_DELETE_SELF|syscall.IN_MOVE_SELF)
 	if e != nil {
+		note(watchBindFailed)
 		syscall.Close(fd)
 		return nil, errObservation
 	}
