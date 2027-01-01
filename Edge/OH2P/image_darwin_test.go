@@ -32,3 +32,12 @@ func TestImageRefusesLinksSizesAndDigest(t *testing.T) {
 		t.Fatal("digest or link accepted")
 	}
 }
+
+func TestUSBProfileDoesNotTrustNamesOrLogMessages(t *testing.T) {
+	for _, value := range []string{"", "adbd", "usb uac & adb start: OK!", "uac2"} {
+		result := inspectReleaseUSB(func(_ string, _ int64) []byte { return []byte(value) })
+		if result.Matched || result.LiveEnumerated || result.ProgramChannelVerified || result.NormalStartup != "unknown" || result.Restart != "unknown" {
+			t.Fatalf("an unrecognized script must not identify a mode: %+v", result)
+		}
+	}
+}

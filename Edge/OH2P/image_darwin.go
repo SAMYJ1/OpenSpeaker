@@ -57,7 +57,7 @@ func checkImage(args []string) bool {
 		return false
 	}
 	load := func(name string, limit int64) []byte {
-		// The path inside the image comes from staticMatch, never the command line.
+		// Only the built-in audio and USB profiles choose image member paths.
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, tool, "-processors", "1", "-strict-errors", "-no-progress", "-cat", path, strings.TrimPrefix(name, "/"))
@@ -79,12 +79,17 @@ func checkImage(args []string) bool {
 		}
 		return data
 	}
-	if !staticMatch(load) || !verifiedFile(path, args[2]) {
+	if !staticMatch(load) {
+		return false
+	}
+	usb := inspectReleaseUSB(load)
+	if !verifiedFile(path, args[2]) {
 		return false
 	}
 	result := map[string]any{
 		"profile": "OH2P 1.62.2", "source": "offline profile match only",
-		"matched_files": len(profile), "live_device_queried": false, "capture_allowed": false,
+		"usb_boot_profile": usb,
+		"matched_files":    len(profile), "live_device_queried": false, "capture_allowed": false,
 		"declared_input": "mico_record", "sample_rate": 48000, "format": "S32_LE",
 		"microphone_indices": []int{0, 1, 2}, "reference_index": 3, "physical_positions": "unverified",
 		"runtime_microphone": "unknown", "runtime_volume": "unknown", "runtime_assistant": "unknown",

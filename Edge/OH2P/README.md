@@ -17,6 +17,14 @@ go build -trimpath -buildvcs=false -o /tmp/oh2p-inspect-mac .
 
 传入已验证的 40 MiB `system0` 常规文件和备份清单中对应的完整 SHA-256。请勿传入压缩包、磁盘设备或未经验证的镜像。程序从 PATH 选择绝对路径的 `unsquashfs`，以 `-cat` 读取限定的系统文件，不挂载、执行或导出厂商程序。它检查版本、架构、13 个已分析音频相关文件的指纹，并在结束时复核原文件校验值。相符时报告该版本的已知通道定义。它不能推断其他固件的布局，也不判断当前启动槽位。
 
+### 零售系统能否直接通过 USB 运行工具
+
+Mac 端会额外核对三份已知 USB 启动脚本。音频文件匹配与 USB 配置匹配分开报告。只有脚本和发行版本一致时，`usb_boot_profile.normal_startup` 和 `usb_service_restart` 才会显示 `uac2_audio_only`，缺失或不同则显示 `unknown`。离线检查不枚举实机，`live_enumerated` 与 `program_channel_verified` 始终为假。
+
+在已核验的 OH2P 1.62.2 零售备份中，启动服务名称包含 adbd，镜像中也有对应程序。但正常启动路径按 release 标记选择 UAC2 音频功能。音频专用分支会输出一条同时提到 ADB 的通用成功消息，因此不能从文件名或日志推断调试接口已启用。USB 音频控制、USB 收放音和获授权的系统进程执行是不同的能力。可参考 [Linux USB gadget 配置说明](https://docs.kernel.org/usb/gadget_configfs.html) 与 [UAC2 功能文档](https://docs.kernel.org/usb/gadget-testing.html#uac2-function)。
+
+ARM 快照程序需要正在运行的 Linux、原厂音频服务和本机消息总线。启动阶段的 USB 维护连接无法单独提供这些运行时状态。此工具不启用调试、不改启动选择、不传送或安装程序。只为尝试本工具而切换系统没有已验证的收益。
+
 | 项目 | 1.62.2 静态依据 | 在运行中的含义 |
 | --- | --- | --- |
 | 禁麦 | `/etc/init.d/pns` 的 `mic_get` 查看 `/tmp/mipns/mute`。`microphone.status` 也使用这条路径 | 标记存在或 `info.status=1` 表示禁麦。会优先按禁止处理。标记缺失与 `status=0` 同时成立也只有软件报告打开的含义。 |
