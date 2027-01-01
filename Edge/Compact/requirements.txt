@@ -1,0 +1,5 @@
+# Build machine only. The ARM terminal does not load a Python runtime.
+onnx==1.24.0
+onnxruntime==1.32.0
+numpy==2.6.0
+pypinyin==0.56.0

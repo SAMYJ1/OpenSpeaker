@@ -1,5 +1,6 @@
 """Offline wake / echo / privacy checks across a real loopback mTLS connection."""
 
+import argparse
 import asyncio
 import ctypes as C
 import os
@@ -13,10 +14,10 @@ from pathlib import Path
 from pair import issue
 from paired import ALPN, HEADER, Receiver
 from voice_check import sample
-from wakeword import DEFAULT_NAME, WAKE, Detector, keywords
+from wakeword import DEFAULT_NAME, END, NATIVE, WAKE, Detector, keywords
 
 
-async def main():
+async def main(compact=None):
     build = Path(os.environ.get("OPEN_SPEAKER_BUILD", "build")).resolve()
     directory = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory() as temp:
@@ -29,31 +30,44 @@ async def main():
         trigger = sample("小白小白")
         stock = sample("小爱同学")
         assets = build / "assets"
-        bundle = root / "test-terminal"
-        (bundle / "bin").mkdir(parents=True)
-        shutil.copytree(assets / "kws", bundle / "kws")
-        (bundle / "kws/keywords.txt").write_text(keywords(assets / "kws", DEFAULT_NAME))
-        await asyncio.to_thread(
-            subprocess.run,
-            [
-                "clang",
-                "-O2",
-                str(directory / "Wake/spot.c"),
-                "-L" + str(assets / "lib"),
-                "-lSpeakerHub",
-                "-Wl,-rpath," + str(assets / "lib"),
-                "-o",
-                str(bundle / "bin/spot"),
-            ],
-            check=True,
-        )
-        await asyncio.to_thread(
-            subprocess.run,
-            ["go", "build", "-trimpath", "-buildvcs=false", "-o", str(bundle / "bin/edge"), "."],
-            cwd=directory / "Transport",
-            check=True,
-            env=dict(os.environ, CGO_ENABLED="0"),
-        )
+        if compact is not None:
+            bundle = compact.resolve(strict=True)
+            if not (bundle / "bin" / "spot-lite").is_file():
+                raise ValueError("Build the macOS compact bundle for this test")
+        else:
+            bundle = root / "test-terminal"
+            (bundle / "bin").mkdir(parents=True)
+            shutil.copytree(assets / "kws", bundle / "kws")
+            (bundle / "kws/keywords.txt").write_text(keywords(assets / "kws", DEFAULT_NAME))
+            await asyncio.to_thread(
+                subprocess.run,
+                [
+                    "clang",
+                    "-O2",
+                    str(directory / "Wake/spot.c"),
+                    "-L" + str(assets / "lib"),
+                    "-lSpeakerHub",
+                    "-Wl,-rpath," + str(assets / "lib"),
+                    "-o",
+                    str(bundle / "bin/spot"),
+                ],
+                check=True,
+            )
+            await asyncio.to_thread(
+                subprocess.run,
+                [
+                    "go",
+                    "build",
+                    "-trimpath",
+                    "-buildvcs=false",
+                    "-o",
+                    str(bundle / "bin/edge"),
+                    ".",
+                ],
+                cwd=directory / "Transport",
+                check=True,
+                env=dict(os.environ, CGO_ENABLED="0"),
+            )
         det = Detector(
             C.CDLL(str(assets / "lib/libSpeakerHub.dylib")), assets / "kws", DEFAULT_NAME
         )
@@ -61,7 +75,22 @@ async def main():
         found = [
             i // 640 for i in range(0, len(series), 640) if det.push(series[i : i + 640]) & WAKE
         ]
-        det.close()
+        if compact is not None:
+            # Check that the two independent workers locate the trigger in
+            # the same 160 ms chunk for this known synthetic phrase.
+            frames_in = b"".join(b"\x01" + series[i : i + 640] for i in range(0, len(series), 640))
+            completed = await asyncio.to_thread(
+                subprocess.run,
+                [bundle / "bin/spot-lite", bundle / "kws/profile.bin"],
+                input=frames_in,
+                stdout=subprocess.PIPE,
+                check=True,
+            )
+            check = completed.stdout
+            assert check[0] == 65 and len(check) == len(series) // 640 + 1
+            hits = [i for i, flag in enumerate(check[1:]) if flag & WAKE]
+            assert hits == found, (hits, found)
+        det.reset()
         assert len(found) == 1
         onset = found[0] + 1 - len(offline) // 640
         print("expected first postwake packet", onset)
@@ -73,8 +102,12 @@ async def main():
         async def use(io):
             tls = io.writer.get_extra_info("ssl_object")
             secure.append((tls.version(), tls.selected_alpn_protocol()))
+            det.reset()
             while True:
                 x = await io.read()
+                if compact is not None and det.in_call(x) & (NATIVE | END):
+                    io.flush()
+                    return
                 recv.append((len(secure), x))
                 if io.received == 2:
                     io.write(bytes([42]) * 1920)
@@ -163,7 +196,12 @@ async def main():
                 receiver.cancel()
                 await asyncio.gather(receiver, return_exceptions=True)
             await server.close()
+            det.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--compact", type=Path, help="use a local macOS bundle with the default profile"
+    )
+    asyncio.run(main(parser.parse_args().compact))

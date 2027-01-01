@@ -15,13 +15,22 @@ import (
 )
 
 type detector interface{ next([]byte) (byte, error) }
+
+const statusLifetime = 500 * time.Millisecond
+
+type stampedCapture struct {
+	frame capture
+	at    time.Time
+}
+
 type terminal struct {
-	kws     detector
-	dial    func() *link
-	sink    func(packet) error
-	session *link
-	armed   bool
-	hold    int
+	kws      detector
+	dial     func() *link
+	sink     func(packet) error
+	session  *link
+	armed    bool
+	hold     int
+	wakeOnly bool
 }
 
 func (t *terminal) stop() error {
@@ -39,6 +48,13 @@ func (t *terminal) stop() error {
 	return e
 }
 func (t *terminal) handle(c capture) error {
+	return t.handleAt(c, time.Now())
+}
+
+func (t *terminal) handleAt(c capture, received time.Time) error {
+	if time.Since(received) >= statusLifetime {
+		return errors.New("stale local audio discarded")
+	}
 	if c.state != permitted {
 		if t.session != nil || t.armed {
 			return t.stop()
@@ -50,18 +66,34 @@ func (t *terminal) handle(c capture) error {
 		return nil
 	}
 	t.armed = true
-	flags, e := t.kws.next(c.pcm)
-	if e != nil {
-		return e
-	}
-	if flags&(native|end) != 0 {
-		return t.stop()
-	}
-	if t.session == nil {
-		if flags&wake != 0 {
-			t.session = t.dial()
+	if t.session == nil || !t.wakeOnly {
+		flags, e := t.kws.next(c.pcm)
+		if e != nil {
+			return e
 		}
-		return nil // never submit the trigger or earlier audio
+		if flags&(native|end) != 0 {
+			return t.stop()
+		}
+		if time.Since(received) >= statusLifetime {
+			return errors.New("stale keyword result discarded")
+		}
+		if t.session == nil {
+			if flags&wake != 0 {
+				// Discard the pre-wake feature history. During a call the Mac
+				// checks acoustic exit and stock names after echo removal.
+				// Hardware mute and stock-activity flags always win locally.
+				if t.wakeOnly {
+					if _, err := t.kws.next(nil); err != nil {
+						return err
+					}
+				}
+				if time.Since(received) >= statusLifetime {
+					return errors.New("stale wake discarded")
+				}
+				t.session = t.dial()
+			}
+			return nil // never submit the trigger or earlier audio
+		}
 	}
 	select {
 	case <-t.session.ctx.Done():
@@ -73,11 +105,11 @@ func (t *terminal) handle(c capture) error {
 	}
 }
 
-func serve(ctx context.Context, in io.Reader, out io.Writer, m *microphone, s detector, addr string, cfg *tls.Config) error {
+func serve(ctx context.Context, in io.Reader, out io.Writer, m *microphone, s *spotter, addr string, cfg *tls.Config) error {
 	if err := checkAddress(addr); err != nil {
 		return err
 	}
-	packets := make(chan capture, 1)
+	packets := make(chan stampedCapture, 1)
 	readErr := make(chan error, 1)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -89,16 +121,16 @@ func serve(ctx context.Context, in io.Reader, out io.Writer, m *microphone, s de
 				return
 			}
 			select {
-			case packets <- c:
+			case packets <- stampedCapture{c, time.Now()}:
 			case <-ctx.Done():
 				return
 			}
 		}
 	}()
 	w := &writer{out, 0}
-	t := terminal{kws: s, dial: func() *link { return newLink(addr, cfg) }, sink: w.write}
+	t := terminal{kws: s, wakeOnly: s.compact, dial: func() *link { return newLink(addr, cfg) }, sink: w.write}
 	defer t.stop()
-	watchdog := time.NewTimer(500 * time.Millisecond)
+	watchdog := time.NewTimer(statusLifetime)
 	defer watchdog.Stop()
 	for {
 		var down <-chan packet
@@ -116,8 +148,8 @@ func serve(ctx context.Context, in io.Reader, out io.Writer, m *microphone, s de
 			}
 			return errors.New("incomplete local frame")
 		case c := <-packets:
-			watchdog.Reset(500 * time.Millisecond)
-			if e := t.handle(c); e != nil {
+			watchdog.Reset(time.Until(c.at.Add(statusLifetime)))
+			if e := t.handleAt(c.frame, c.at); e != nil {
 				return e
 			}
 		case <-watchdog.C:

@@ -77,20 +77,39 @@ func (m *microphone) read(r io.Reader) (capture, error) {
 }
 
 type spotter struct {
-	proc *exec.Cmd
-	w    io.WriteCloser
-	r    io.ReadCloser
+	proc    *exec.Cmd
+	w       io.WriteCloser
+	r       io.ReadCloser
+	compact bool
 }
 
-func openSpotter(bundle string) (*spotter, error) {
-	path, err := filepath.Abs(bundle)
-	if err != nil {
+func spotterArgs(path string) ([]string, error) {
+	// The compact worker is self-contained. Never retry a broken compact
+	// bundle with a different model or the legacy dynamic loader.
+	compact := filepath.Join(path, "bin", "spot-lite")
+	if info, err := os.Lstat(compact); err == nil {
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+			return nil, errors.New("invalid compact keyword worker")
+		}
+		return []string{compact, filepath.Join(path, "kws", "profile.bin")}, nil
+	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
 	args := []string{filepath.Join(path, "bin", "spot"), filepath.Join(path, "kws"), filepath.Join(path, "kws", "keywords.txt")}
 	if runtime.GOOS == "linux" && runtime.GOARCH == "arm" {
 		lib := filepath.Join(path, "lib")
 		args = append([]string{filepath.Join(lib, "ld-linux-armhf.so.3"), "--library-path", lib}, args...)
+	}
+	return args, nil
+}
+func openSpotter(bundle string) (*spotter, error) {
+	path, err := filepath.Abs(bundle)
+	if err != nil {
+		return nil, err
+	}
+	args, err := spotterArgs(path)
+	if err != nil {
+		return nil, err
 	}
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Dir = path
@@ -110,7 +129,7 @@ func openSpotter(bundle string) (*spotter, error) {
 		r.Close()
 		return nil, e
 	}
-	s := &spotter{cmd, w, r}
+	s := &spotter{proc: cmd, w: w, r: r, compact: filepath.Base(args[0]) == "spot-lite"}
 	var result [1]byte
 	if _, e = io.ReadFull(r, result[:]); e != nil || result[0] != 0x41 {
 		s.close()

@@ -6,6 +6,8 @@ A macOS voice bridge for smart speakers. Local wake words, a USB audio adapter, 
 
 **0.4.0 · 原生全双工与多 Agent**　用唤醒词打开语音会话，边聊边查任务、创建任务或补充要求。回答声音和任务执行者可以分别选择。现阶段日常入口是 Mac 上的 USB 音频，另有[局域网与 ARM 实验终端](Edge/README.md)。
 
+**轻量终端**　[ARMv7 构建和离线验收](Edge/Compact/README.md)只在终端保留本地唤醒和加密音频传输，其他语音处理在 Mac 进行。此版本供模拟和验证使用，未在原厂音箱上部署。
+
 ## 先试这几句话
 
 1. 给音箱正常供电，用 USB-C 数据线接入 Mac。系统声音设置里要同时有音箱的输入和输出。

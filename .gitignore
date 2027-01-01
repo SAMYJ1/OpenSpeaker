@@ -32,6 +32,14 @@ local-settings*
 *.crt
 *.p12
 *.cpio*
+*.sqfs
+*.squashfs
+*.pf
+*.raw
+*.ubi
+*.ubifs
+**/bin/spot-lite
+**/bin/edge
 Edge/runtime/
 Edge/pairing/
 Edge/Transport/Transport
