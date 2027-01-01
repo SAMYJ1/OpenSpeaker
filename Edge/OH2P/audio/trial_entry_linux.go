@@ -14,7 +14,21 @@ import (
 
 func matchedSystem() bool {
 	b, err := os.ReadFile("/proc/cmdline")
-	return err == nil && slotWithEvidence(b, liveMTD) && staticMatch(readStatic)
+	if err != nil || len(b) == 0 {
+		note(slotMissing)
+		return false
+	}
+	if !slotWithEvidence(b, liveMTD) {
+		note(slotUnconfirmed)
+		return false
+	}
+	note(slotOK)
+	if !staticMatch(readStatic) {
+		note(profileMismatch)
+		return false
+	}
+	note(profileOK)
+	return true
 }
 func runTrial(ctx context.Context, dir string, check func() bool, collect func(context.Context, io.Writer) error) error {
 	if !check() {
@@ -22,15 +36,23 @@ func runTrial(ctx context.Context, dir string, check func() bool, collect func(c
 	}
 	permit, err := readGrant(dir)
 	if err != nil {
+		note(badGrant)
 		return denied
 	}
+	note(grantOK)
 	// Never hold the boot sequence. This check is in the service process,
 	// not in the init script. No wall-clock updates and no connection retries.
 	if err := awaitReady(ctx, permit, localReady); err != nil {
 		return err
 	}
 	p, cfg, err := config(dir, time.Now())
-	if err != nil || permit != p || !check() || !localReady(p) {
+	if err != nil {
+		note(invalidIdentity)
+		return denied
+	}
+	note(identityOK)
+	if permit != p || !check() || !localReady(p) {
+		note(recheckFailed)
 		return denied
 	}
 	return sendOnce(ctx, p, cfg, collect)
@@ -45,20 +67,28 @@ func Main() {
 	if _, err := os.Lstat(grantRoot + "/permit.json"); err != nil {
 		os.Exit(3)
 	}
+	history.save = writeCheckpoint
+	note(entered)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	err := runTrial(ctx, grantRoot, matchedSystem, func(ctx context.Context, w io.Writer) error {
 		if !matchedSystem() {
+			note(recheckFailed)
 			return denied
 		}
 		edges, e := markerWatch(ctx, "/tmp/mipns")
 		if e != nil {
+			note(watchFailed)
 			return e
 		}
 		// This preset deliberately excludes full player context and song metadata.
+		note(observing)
 		return observe(ctx, w, edges, sampler(readMarkers, runQueryContext, false), trialLimit)
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			note(cancelled)
+		}
 		os.Exit(4)
 	}
 }

@@ -162,3 +162,33 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ordered, ["built", "bound", "published"])
         self.assertFalse(stats["capture_allowed"])
         self.assertFalse(self.path.parent.exists())
+
+
+class TransportPhases(unittest.IsolatedAsyncioTestCase):
+    async def test_tcp_without_tls_is_reported_separately(self):
+        with p.temporary_material("10.0.0.1", 48527) as (root, window):
+            receiver = p.OneTrial(root / "host", may_start=window.may_start)
+            try:
+                _, port = await receiver.listen()
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                writer.close()
+                await writer.wait_closed()
+                await asyncio.sleep(0.05)
+                self.assertEqual(receiver.transport_counts(), {"tcp": 1, "tls": 0, "paired": 0})
+                self.assertFalse(receiver.used)
+                self.assertEqual(receiver.trace.rows, [])
+                reader, writer = await connect(port, root / "device", "openspeaker/1")
+                await asyncio.wait_for(reader.read(1), 2)
+                writer.close()
+                await writer.wait_closed()
+                self.assertEqual(receiver.transport_counts(), {"tcp": 2, "tls": 1, "paired": 0})
+                self.assertFalse(receiver.used)
+                reader, writer = await connect(port, root / "device")
+                self.assertEqual(await asyncio.wait_for(reader.readexactly(1), 2), b"\x01")
+                self.assertEqual(receiver.transport_counts(), {"tcp": 3, "tls": 2, "paired": 1})
+                writer.close()
+                await writer.wait_closed()
+                with self.assertRaises(ValueError):
+                    await asyncio.wait_for(receiver.result, 2)
+            finally:
+                await receiver.close()

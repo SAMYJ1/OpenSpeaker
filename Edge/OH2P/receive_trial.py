@@ -10,6 +10,7 @@ import contextlib
 import ipaddress
 import json
 import os
+import socket
 import ssl
 from pathlib import Path
 
@@ -204,6 +205,17 @@ def address(value):
     return str(a)
 
 
+class CountingSocket(socket.socket):
+    """Count raw accepts before TLS. Never store or publish peer addresses."""
+
+    count = 0
+
+    def accept(self):
+        sock, endpoint = super().accept()
+        self.count += 1
+        return sock, endpoint
+
+
 class OneTrial:
     def __init__(self, keys, *, may_start=None):
         self.may_start = may_start
@@ -215,23 +227,42 @@ class OneTrial:
         self.server = None
         self.active = None
         self.used = False
+        self.listener = None
+        self.handshakes = 0
+
+    def transport_counts(self):
+        return {
+            "tcp": self.listener.count if self.listener is not None else 0,
+            "tls": self.handshakes,
+            "paired": int(self.used),
+        }
 
     async def listen(self, host="127.0.0.1", port=0):
         require(not self.closed and self.server is None and not self.used and 0 <= port < 65536)
-        self.server = await asyncio.start_server(
-            self.accept,
-            address(host),
-            port,
-            ssl=self.tls,
-            ssl_handshake_timeout=4,
-            ssl_shutdown_timeout=1,
-            limit=512,
-            backlog=1,
-        )
+        addr = address(host)
+        listener = CountingSocket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            listener.setblocking(False)
+            listener.bind((addr, port))
+            self.listener = listener
+            self.server = await asyncio.start_server(
+                self.accept,
+                sock=listener,
+                ssl=self.tls,
+                ssl_handshake_timeout=4,
+                ssl_shutdown_timeout=1,
+                limit=512,
+                backlog=1,
+            )
+        except BaseException:
+            listener.close()
+            raise
         return self.server.sockets[0].getsockname()
 
     async def accept(self, reader, writer):
         tls = writer.get_extra_info("ssl_object")
+        if tls:
+            self.handshakes += 1
         if (
             self.used
             or self.closed

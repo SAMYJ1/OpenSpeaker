@@ -149,7 +149,25 @@ async def wait_once(receiver, window):
         return report
 
 
-async def receive_once(host, port, staged, *, prepare=None):
+def report_transport(counts):
+    # A TCP accept alone may be unrelated traffic. Keep counts only.
+    print(
+        f"TCP 接入 {counts['tcp']}　TLS 完成 {counts['tls']}　设备身份通过 {counts['paired']}",
+        flush=True,
+    )
+
+
+async def follow_transport(receiver, callback):
+    previous = None
+    while True:
+        counts = receiver.transport_counts()
+        if counts != previous:
+            callback(counts)
+            previous = counts
+        await asyncio.sleep(0.25)
+
+
+async def receive_once(host, port, staged, *, prepare=None, transport=None):
     """Do all offline work before listening. Publish once, only after binding."""
     with temporary_material(host, port) as (root, window):
         payload = root / "device"
@@ -157,13 +175,21 @@ async def receive_once(host, port, staged, *, prepare=None):
             payload = prepare(payload, window, endpoint(host, port))
             check(window.may_start())
         receiver = OneTrial(root / "host", may_start=window.may_start)
+        monitor = None
         try:
             await receiver.listen(host, port)
             check(window.may_start())
             staged(payload, window)
+            if transport is not None:
+                monitor = asyncio.create_task(follow_transport(receiver, transport))
             return await wait_once(receiver, window)
         finally:
+            if monitor is not None:
+                monitor.cancel()
+                await asyncio.gather(monitor, return_exceptions=True)
             await receiver.close()
+            if transport is not None and monitor is not None:
+                transport(receiver.transport_counts())
             if receiver.result.done() and not receiver.result.cancelled():
                 receiver.result.exception()
 
@@ -182,7 +208,7 @@ async def live(host, port):
     for sig in stops:
         loop.add_signal_handler(sig, task.cancel)
     try:
-        return await receive_once(host, port, notice)
+        return await receive_once(host, port, notice, transport=report_transport)
     finally:
         for sig in stops:
             loop.remove_signal_handler(sig)

@@ -131,6 +131,7 @@ func slotWithEvidence(raw []byte, numericRoot func(string) bool) bool {
 		switch k {
 		case "root", "ubi.mtd", "boot_part", "boot_source", "androidboot.slot_suffix", "androidboot.slot":
 			if seen[k] {
+				note(slotConflict)
 				return false
 			}
 			seen[k] = true
@@ -143,17 +144,25 @@ func slotWithEvidence(raw []byte, numericRoot func(string) bool) bool {
 				switch id {
 				case "system0", "/dev/mtd/by-name/system0", "/dev/block/by-name/system0", "ubi0:system0":
 					system = true
+				case "system1", "/dev/mtd/by-name/system1", "/dev/block/by-name/system1", "ubi0:system1":
+					note(slotConflict)
+					return false
 				default:
 					if k != "root" || numericRoot == nil || !numericRoot(id) {
+						if strings.HasPrefix(id, "/dev/mtdblock") {
+							note(mtdUnconfirmed)
+						}
 						return false
 					}
 					system = true
 				}
 			case "androidboot.slot_suffix", "androidboot.slot":
+				note(slotConflict)
 				// No established mapping to the two vendor slots.
 				return false
 			case "boot_part", "boot_source":
 				if id != "boot0" && id != "system0" {
+					note(slotConflict)
 					return false
 				}
 			}
@@ -169,6 +178,7 @@ type timeoutWriter struct {
 
 func (w timeoutWriter) Write(b []byte) (int, error) {
 	if !w.grant.active(time.Now()) {
+		note(expiredInSession)
 		return 0, denied
 	}
 	if err := w.c.SetWriteDeadline(time.Now().Add(800 * time.Millisecond)); err != nil {
@@ -179,27 +189,43 @@ func (w timeoutWriter) Write(b []byte) (int, error) {
 
 func sendOnce(parent context.Context, p grant, cfg *tls.Config, collect func(context.Context, io.Writer) error) error {
 	if cfg == nil || !p.valid(time.Now()) {
+		note(tooLate)
 		return denied
 	}
 	ctx, cancel := context.WithTimeout(parent, 98*time.Second)
 	defer cancel()
-	dialer := tls.Dialer{Config: cfg, NetDialer: &net.Dialer{Timeout: 3 * time.Second}}
-	conn, e := dialer.DialContext(ctx, "tcp4", p.Endpoint)
+	note(tcpStart)
+	dialer := net.Dialer{Timeout: 3 * time.Second}
+	raw, e := dialer.DialContext(ctx, "tcp4", p.Endpoint)
 	if e != nil {
+		note(networkFailure(e))
+		return denied
+	}
+	defer raw.Close()
+	note(tcpOK)
+	// Never send application data until both the standard TLS verification
+	// and the pinned peer and protocol checks have succeeded.
+	onCancel := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	defer onCancel()
+	conn := tls.Client(raw, cfg)
+	if conn.SetDeadline(time.Now().Add(3*time.Second)) != nil || conn.HandshakeContext(ctx) != nil {
+		note(tlsFailed)
 		return denied
 	}
 	defer conn.Close()
-	onCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer onCancel()
-	if e = conn.SetDeadline(time.Now().Add(3 * time.Second)); e != nil {
+	note(tlsOK)
+	if conn.SetDeadline(time.Now().Add(3*time.Second)) != nil {
+		note(missingReady)
 		return denied
 	}
 	// One fixed readiness byte, not an RPC channel. EOF or any further
 	// inbound application data interrupts collection.
 	var ready [1]byte
 	if _, e = io.ReadFull(conn, ready[:]); e != nil || ready[0] != 1 {
+		note(missingReady)
 		return denied
 	}
+	note(hostReady)
 	if e = conn.SetReadDeadline(time.Time{}); e != nil {
 		return denied
 	}
@@ -209,7 +235,14 @@ func sendOnce(parent context.Context, p grant, cfg *tls.Config, collect func(con
 		cancel()
 	}()
 	if !p.active(time.Now()) {
+		note(expiredInSession)
 		return denied
 	}
-	return collect(ctx, timeoutWriter{conn, p})
+	e = collect(ctx, timeoutWriter{conn, p})
+	if e != nil {
+		note(sessionStopped)
+	} else {
+		note(sessionComplete)
+	}
+	return e
 }

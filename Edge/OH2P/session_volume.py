@@ -31,6 +31,7 @@ class VolumeInputs:
     program_sha256: str
     unpacker: Path
     packer: Path
+    usb_helper_sha256: str | None = None
 
 
 def local_run(tool, args, folder, *, output=subprocess.DEVNULL):
@@ -65,7 +66,8 @@ def checked_master(inputs, folder):
     master = read_verified(inputs.master, inputs.master_sha256)
     n, ts, _ = system_info(inputs.factory)
     m, ts2, used = system_info(inputs.master)
-    require(n == 2117 and m == 2126 and ts == ts2 == STAMP and not any(master[used:]))
+    expected_count = 2126 if inputs.usb_helper_sha256 is None else 2127
+    require(n == 2117 and m == expected_count and ts == ts2 == STAMP and not any(master[used:]))
     inspect_plain(master)
     a = folder / "factory.sqfs"
     b = folder / "master.sqfs"
@@ -75,7 +77,12 @@ def checked_master(inputs, folder):
     old = tree(inputs.unpacker, a, folder / "factory.pf")
     base = tree(inputs.unpacker, b, folder / "base.pf")
     service = Path(__file__).with_name("trial_service").read_bytes()
-    status = compare(old, base, STAMP, service)
+    if inputs.usb_helper_sha256 is None:
+        status = compare(old, base, STAMP, service)
+    else:
+        from Edge.OH2P.usb_layer import checked_layout
+
+        status = checked_layout(old, base, STAMP, service, inputs.usb_helper_sha256)
     require(
         len(old) == n
         and len(base) == m
@@ -196,10 +203,12 @@ def rehearsal(inputs):
     }
 
 
-async def receive_volume(inputs, host, port, staged):
+async def receive_volume(inputs, host, port, staged, *, transport=None):
     """Prepare one private volume and listen on one explicit LAN interface."""
     from functools import partial
 
     from Edge.OH2P.pair_trial import receive_once
 
-    return await receive_once(host, port, staged, prepare=partial(stage, inputs))
+    return await receive_once(
+        host, port, staged, prepare=partial(stage, inputs), transport=transport
+    )
