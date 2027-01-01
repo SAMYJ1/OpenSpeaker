@@ -16,6 +16,8 @@ import tempfile
 from collections import Counter
 from pathlib import Path, PurePosixPath
 
+from plain_xz import inspect_plain
+
 LIMIT = 40 * 1024 * 1024
 # Use a random-looking reservation large enough for a test identity and settings.
 # No operational certificate, identity or private key enters the comparison.
@@ -153,8 +155,6 @@ def repack(temp, label, pseudo, expected, stock, stamp):
         str(gid),
         "-root-time",
         str(root_time),
-        "-Xbcj",
-        "arm,armthumb",
     ]
     subprocess.run(
         ["mksquashfs", blank, image, "-pf", pseudo, *opts],
@@ -171,6 +171,7 @@ def repack(temp, label, pseudo, expected, stock, stamp):
     size = image.stat().st_size
     after.unlink()
     return {
+        "compression_profile": inspect_plain(image.read_bytes()),
         "used_bytes": used,
         "padded_bytes": size,
         "headroom_bytes": LIMIT - size,

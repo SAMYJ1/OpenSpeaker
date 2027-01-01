@@ -64,6 +64,12 @@ export PYTHONPATH="$PWD/Sources:$PWD/Tests:$B/compilerPackages:$B/offlinePackage
 
 在临时目录分别生成原厂对照组和加入组件的测试组，采用相同的 128 KiB 块、XZ 压缩和对齐方式。程序预留 16 KiB 不易压缩的模拟配置，严格解包，检查原有路径、类型、属主、权限、时间、链接目标、设备号和文件字节。输出 JSON 后清理临时副本，无需挂载或写入设备。容量以实际对齐后的长度计算。40 MiB 仅适用于本次核验的系统区，报告不能证明实机可启动。
 
+### OH2P 压缩格式
+
+体积核验默认使用 128 KiB 块和普通 XZ，不使用 ARM 或 ARM-Thumb 指令过滤器。上游 4.9.61 的[解码器开关](https://github.com/gregkh/linux/blob/v4.9.61/lib/xz/Kconfig#L24-L32)可分别配置。只检查能否挂载会错过部分文件不可读的情况。核验工具会检查压缩流并比对原始文件和元数据。更早使用额外过滤器测出的体积不能直接与新结果比较。
+
+已有本地样本可按 [OH2P 离线复核说明](../OH2P/README.md)使用 `check_lab.py --plain-128`。此检查限定本项目的已知单块 XZ 格式。它不通用于所有 SquashFS 实现，不验证厂商签名。
+
 ## 模型和实现
 
 - [compile_net.py](compile_net.py) 在 Mac 上固定单通道输入尺寸、处理常量、合并重复的激活运算并分配可重用的工作区。[neural.c](neural.c) 实现这套模型用到的算子，包括 ARM NEON 整数乘加。定点卷积、查表和不同平台的浮点舍入会造成数值差异。

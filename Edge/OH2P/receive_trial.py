@@ -205,7 +205,10 @@ def address(value):
 
 
 class OneTrial:
-    def __init__(self, keys):
+    def __init__(self, keys, *, may_start=None):
+        self.may_start = may_start
+        self.connected = asyncio.Event()
+        self.closed = False
         self.tls, self.pin = context(keys)
         self.result = asyncio.get_running_loop().create_future()
         self.trace = Timeline()
@@ -214,7 +217,7 @@ class OneTrial:
         self.used = False
 
     async def listen(self, host="127.0.0.1", port=0):
-        require(self.server is None and not self.used and 0 <= port < 65536)
+        require(not self.closed and self.server is None and not self.used and 0 <= port < 65536)
         self.server = await asyncio.start_server(
             self.accept,
             address(host),
@@ -231,6 +234,8 @@ class OneTrial:
         tls = writer.get_extra_info("ssl_object")
         if (
             self.used
+            or self.closed
+            or (self.may_start is not None and not self.may_start())
             or not tls
             or tls.selected_alpn_protocol() != PROTOCOL
             or tls.getpeercert(True) != self.pin
@@ -238,6 +243,7 @@ class OneTrial:
             writer.close()
             return
         self.used = True
+        self.connected.set()
         self.active = writer
         self.server.close()
         try:
@@ -259,6 +265,7 @@ class OneTrial:
             self.active = None
 
     async def close(self):
+        self.closed = True
         if self.active:
             self.active.close()
         if self.server:

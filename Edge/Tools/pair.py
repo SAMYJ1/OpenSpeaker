@@ -11,8 +11,15 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 
-def issue(folder):
-    now = datetime.now(UTC)
+def issue(folder, *, status_seconds=None):
+    """Keep the standard voice pairing independent from brief status sessions."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    if status_seconds is None:
+        start, end = now - timedelta(minutes=3), now + timedelta(days=90)
+    else:
+        if type(status_seconds) is not int or not 120 <= status_seconds <= 900:
+            raise ValueError("Status credentials require 120 through 900 seconds")
+        start, end = now, now + timedelta(seconds=status_seconds)
     root = Path(folder)
     root.mkdir(mode=0o700, parents=False, exist_ok=False)
 
@@ -32,8 +39,8 @@ def issue(folder):
             .issuer_name(issuer)
             .public_key(k.public_key())
             .serial_number(x509.random_serial_number())
-            .not_valid_before(now - timedelta(minutes=3))
-            .not_valid_after(now + timedelta(days=90))
+            .not_valid_before(start)
+            .not_valid_after(end)
         )
 
     ca = (
@@ -80,6 +87,8 @@ def issue(folder):
         )
         write(root / part / (part + ".pem"), cert.public_bytes(pem))
         write(root / peer / (part + ".der"), cert.public_bytes(serialization.Encoding.DER))
+    if status_seconds is not None:
+        return int(start.timestamp()), int(end.timestamp())
 
 
 if __name__ == "__main__":

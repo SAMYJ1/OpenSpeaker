@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 
 from measure import BUDGET, LIMIT, read_entries, require, sha, system_info
+from plain_xz import inspect_plain
 
 PRESET = "opt/openspeaker"
 SERVICE = "etc/init.d/openspeaker-check"
@@ -100,9 +101,10 @@ def compare(stock, candidate, stamp, service):
     }
 
 
-def verify(base, base_sha, candidate, candidate_sha):
+def verify(base, base_sha, candidate, candidate_sha, *, plain_128=False):
     original = read_verified(base, base_sha, original=True)
     packed = read_verified(candidate, candidate_sha)
+    compression = {"compression_profile": inspect_plain(packed)} if plain_128 else {}
     n, stamp, used = system_info(base)
     count, ts, length = system_info(candidate, blocks=(131072, 262144))
     require(n == 2117 and ts == stamp and count - n in (9, 15), "unexpected profile")
@@ -125,6 +127,7 @@ def verify(base, base_sha, candidate, candidate_sha):
     read_verified(candidate, candidate_sha)
     return {
         **report,
+        **compression,
         **tail_report(original, used, len(packed)),
         "block_bytes": struct.unpack_from("<I", packed, 12)[0],
         "boot_verified": False,
@@ -139,9 +142,16 @@ if __name__ == "__main__":
     parser.add_argument("--base-sha256", required=True)
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--candidate-sha256", required=True)
+    parser.add_argument(
+        "--plain-128",
+        action="store_true",
+        help="Require 128 KiB blocks, plain LZMA2, CRC32 and no BCJ filters",
+    )
     opt = parser.parse_args()
     try:
-        result = verify(opt.base, opt.base_sha256, opt.candidate, opt.candidate_sha256)
+        result = verify(
+            opt.base, opt.base_sha256, opt.candidate, opt.candidate_sha256, plain_128=opt.plain_128
+        )
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Comparison failed. {exc}\n")
     print(json.dumps(result, indent=2))
