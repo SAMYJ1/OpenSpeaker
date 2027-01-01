@@ -12,6 +12,8 @@ import (
 )
 
 type link struct {
+	locks                                     *Interlock
+	dirty                                     bool
 	g                                         Gate
 	names                                     []byte
 	meter                                     Meter
@@ -40,7 +42,7 @@ func (l *link) status(now time.Time) error {
 		l.end(now, v.Why)
 		v = l.g.View(now)
 	}
-	if v == l.last && now.Sub(l.reported) < 300*time.Millisecond {
+	if !l.dirty && v == l.last && now.Sub(l.reported) < 300*time.Millisecond {
 		return nil
 	}
 	l.last = v
@@ -68,6 +70,13 @@ func (l *link) status(now time.Time) error {
 			data[31] |= 1 << i
 		}
 	}
+	if l.locks != nil {
+		var out [StatusBytes + EvidenceBytes]byte
+		copy(out[:], data[:])
+		l.locks.Report(now).encode(out[StatusBytes:])
+		l.dirty = false
+		return l.write('T', out[:])
+	}
 	return l.write('S', data[:])
 }
 func (l *link) end(now time.Time, why Reason) {
@@ -83,12 +92,17 @@ func (l *link) end(now time.Time, why Reason) {
 		// Keep its positive revocation evidence, never synthesize an unmute.
 		if why == AudioFault {
 			switch l.code {
-			case 20:
+			case 20, 23:
 				why = Muted
 			case 21:
 				why = Native
 			}
 			l.g.Stop(now, why)
+		}
+		if l.locks != nil && (l.code == 20 || l.code == 23) && !l.locks.Locked() {
+			l.locks.revoke()
+			l.g.Stop(now, Muted)
+			why = Muted
 		}
 		l.p = nil
 		l.announced = false
@@ -101,7 +115,7 @@ func (l *link) end(now time.Time, why Reason) {
 func (l *link) start(ctx context.Context, s Sensors, q Packet) error {
 	now := time.Now()
 	mode, ch := Mode(q.Data[0]), q.Data[1]
-	if !l.g.View(now).Ready || q.Epoch != l.g.current.Epoch || l.p != nil {
+	if (l.locks != nil && l.locks.Locked()) || !l.g.View(now).Ready || q.Epoch != l.g.current.Epoch || l.p != nil {
 		return ErrProtocol
 	}
 	words := q.Data[2:]
@@ -144,6 +158,15 @@ func (l *link) start(ctx context.Context, s Sensors, q Packet) error {
 	return nil
 }
 func (l *link) edge(now time.Time, why Reason) error {
+	if l.locks != nil {
+		l.locks.Edge(now, why)
+		l.dirty = true
+		if why == Muted || why == Restored {
+			l.end(now, Muted)
+			return nil
+		}
+	}
+
 	switch why {
 	case Muted, Restored, Native, Unknown:
 		l.end(now, why)
@@ -159,7 +182,26 @@ func (l *link) observe(sample Sample) error {
 	}
 	if sample.At.IsZero() || sample.At.After(now) || now.Sub(sample.At) > SensorLimit {
 		l.end(now, Unknown)
-	} else if sample.Invalid != Settling {
+		return nil
+	}
+	if l.locks != nil {
+		if l.locks.Observe(sample.At, sample.Facts) {
+			l.g.Stop(now, Restored)
+			l.reason = Restored
+			l.dirty = true
+		}
+		if l.locks.Locked() {
+			if l.p != nil || !l.g.muted {
+				l.end(now, Muted)
+			}
+			return nil
+		}
+		if !sample.Facts.Clear() && sample.Invalid == Settling {
+			l.end(now, Unknown)
+			return nil
+		}
+	}
+	if sample.Invalid != Settling {
 		l.end(now, sample.Invalid)
 	} else {
 		l.g.Sample(sample.At, sample.Board)
@@ -281,6 +323,10 @@ func Run(parent context.Context, c net.Conn, s Sensors) error {
 	now := time.Now()
 	l := &link{conn: c, heartbeat: now}
 	l.g.Stop(now, Settling)
+	if s.Independent {
+		l.locks = NewInterlock(now)
+		l.g.Stop(now, Muted)
+	}
 	defer func() { l.end(time.Now(), Lost); _ = c.SetReadDeadline(time.Now()) }()
 	if err := l.status(now); err != nil {
 		return err

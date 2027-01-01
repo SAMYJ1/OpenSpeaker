@@ -8,8 +8,10 @@ struct Snapshot: Codable {
   var last = 0, detail = 0, mask = 0, detected = 0, seconds = 0
   var mute = "unconfirmed", control = "unconfirmed", held = 0
   var locked = false, verified = false, released = false, violation = false
+  var board: BoardReport?
   var valid: Bool {
-    epoch > 0 && (0...3).contains(mode) && (0...20).contains(why) && (0...2).contains(mic)
+    (!renewable || board?.matches(self) == true) && epoch > 0 && (0...3).contains(mode)
+      && (0...20).contains(why) && (0...2).contains(mic)
       && peaks.count == 4 && peaks.allSatisfy { (0...32768).contains($0) }
       && ready == (mode == 0 && why == 1 && !locked)
       && (0...5000).contains(held) && (!verified || held == 5000)
@@ -33,7 +35,7 @@ struct Snapshot: Codable {
   let demo: Bool
   init(demo: Bool) {
     self.demo = demo
-    if demo { preview(0) }
+    if demo { preview(renewable ? 6 : 0) }
   }
   func preview(_ n: Int) {
     guard demo else { return }
@@ -89,6 +91,7 @@ struct Snapshot: Codable {
 
     default: break
     }
+    if renewable { x.populateDemo(n) }
     demoCase = n
     chosen = 1
     accepted = names
@@ -147,7 +150,18 @@ struct Snapshot: Codable {
     let text = mode == 1 ? "" : names
     send("arm \(s.epoch) \(mode) \(chosen)|\(text)")
   }
+  var confirmingRelease: Bool {
+    guard renewable, let b = s.board, s.locked, !s.violation, b.releaseEdges > 0,
+      b.releaseAt > b.muteAt
+    else { return false }
+    return b.elapsed - b.releaseAt <= 1500
+  }
   var muteLabel: String {
+    if confirmingRelease { return "已收到解除标记 · 仍锁定" }
+    if renewable && s.epoch == 0 { return "等待连接" }
+    if renewable && s.violation { return "状态不一致" }
+    if renewable && s.mute == "edge" { return "已锁定 · 等待核对" }
+    if renewable && s.mute == "released" && s.board?.known == false { return "读数待核实" }
     if s.violation { return "计数异常" }
     if s.mute == "reported" {
       return s.verified ? "计数稳定 5 秒" : String(format: "观察中 %.1f / 5 秒", Double(s.held) / 1000)
@@ -169,6 +183,19 @@ struct Snapshot: Codable {
     NSApp.terminate(nil)
   }
   var title: String {
+    if renewable {
+      if s.epoch == 0 { return "等待本次配对" }
+      if s.violation { return "验证中断，收发保持关闭" }
+      if confirmingRelease { return "正在核对按键后的新读数" }
+      if s.mute == "reported" {
+        if s.verified { return "禁麦核验通过，可以短按恢复" }
+        return "已停止收发，请保持禁麦灯亮"
+      }
+      if s.locked {
+        if s.mute == "edge" && s.board?.sourceMark == 0 { return "等待核对解除信号" }
+        return "正在核对禁麦状态，保持关闭"
+      }
+    }
     if s.epoch == 0 { return "等待音箱配对" }
     if s.violation { return "禁麦后计数异常，保持关闭" }
     if s.mute == "edge" { return "收到禁麦标记变化，方向未确认" }
@@ -196,6 +223,25 @@ struct Snapshot: Codable {
     }
   }
   var guide: String {
+    if renewable {
+      if s.epoch == 0 {
+        return demo ? "离线演练，无需按键。实际配对会先确认禁麦，再由你手动开始。" : "确认小爱空闲、禁麦灯灭。等 3 秒后短按一次禁麦键，保持灯亮。配对后按提示恢复。"
+      }
+      if s.violation { return "禁麦记录不连续或计数有变化。请结束本轮，重新发起配对。" }
+      if confirmingRelease { return "请勿重复按键。等待新的麦克风、标记和灯号读数，核对期间保持关闭。" }
+      if s.mute == "reported" {
+        return s.verified
+          ? "灯亮时按键恢复。等灯灭且小爱空闲 4 秒，再手动开始。不会自动开麦。" : "正在核对麦克风、禁麦标记和灯号。保持灯亮，等 5 秒核验通过后再恢复。"
+      }
+      if s.locked {
+        if s.board?.sourceMark == 0 && (s.board?.releaseEdges ?? 0) > 0 {
+          return "请稍候。若灯已灭且 3 秒后仍锁定，请再短按禁麦键，等核验通过再恢复。"
+        }
+        return "三项读数尚未一致。请先保持灯亮，若无变化请结束本轮。"
+      }
+      if s.why == 7 { return "已停止小白的收发。等小爱说完、灯灭且状态稳定后，再手动开始。" }
+      if s.why == 0 && !s.ready { return "等待小爱空闲、音量和麦克风读数稳定。恢复后不会自动开麦。" }
+    }
     if s.epoch == 0 { return "收到音箱的配对连接后，会先检查型号、分区、禁麦与小爱状态。" }
     if s.violation { return "在禁麦期间音频计数出现变化。不要继续收音，请结束本轮核对记录。" }
     if s.mute == "reported" {
@@ -238,10 +284,14 @@ struct Snapshot: Codable {
 private let accent = Color(red: 0.02, green: 0.42, blue: 0.45)
 struct Console: View {
   @ObservedObject var m: Supervisor
-  var stateColor: Color { m.s.locked ? .red : (m.s.why == 7 ? .orange : accent) }
+  var stateColor: Color {
+    if renewable && m.s.mute == "reported" && m.s.verified { return accent }
+    return m.s.locked ? .red : (m.s.why == 7 ? .orange : accent)
+  }
+  var cases: [Int] { renewable ? [6, 7, 3, 5, 1, 2, 8, 4] : Array(0..<6) }
   @ViewBuilder func channels(_ j: Int) -> some View {
     let db = 20 * log10(max(Double(m.s.peaks[j]), 1) / 32768)
-    let chosen = j == m.chosen
+    let chosen = j == m.chosen && (!renewable || m.s.mask != 0)
     let good = m.s.mask & (1 << j) != 0
     let role = j == 3 ? "播放参考" : "麦克风 \(j+1)"
     let color = j == 3 ? Color.secondary : accent
@@ -304,12 +354,14 @@ struct Console: View {
     }.padding(.vertical, 8)
   }
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
+    VStack(alignment: .leading, spacing: renewable ? 10 : 14) {
       HStack {
         Image(systemName: "hifispeaker.2.fill").font(.system(size: 24)).foregroundStyle(accent)
         Text("OpenSpeaker").font(.system(size: 20, weight: .bold))
-        Text("OH2P  /  RC6").font(.system(size: 12, weight: .medium, design: .monospaced))
-          .foregroundStyle(.secondary)
+        Text(renewable ? "OH2P  /  RC7" : "OH2P  /  RC6").font(
+          .system(size: 12, weight: .medium, design: .monospaced)
+        )
+        .foregroundStyle(.secondary)
         Spacer()
         Text(m.demo ? "离线演示" : (m.s.epoch > 0 ? "Wi-Fi 已配对   \(m.s.seconds)s" : "等待 Wi-Fi"))
           .monospacedDigit().font(.system(size: 12, weight: .medium)).foregroundStyle(accent)
@@ -318,11 +370,11 @@ struct Console: View {
       }
       if m.demo {
         HStack(spacing: 5) {
-          ForEach(0..<6, id: \.self) { index in
+          ForEach(cases, id: \.self) { index in
             Button {
               m.preview(index)
             } label: {
-              Text(["准备就绪", "双向语音", "小爱接管", "禁麦核验", "信号不明", "解除禁麦"][index])
+              Text(["准备就绪", "双向语音", "小爱接管", "禁麦核验", "读数不明", "解除禁麦", "等配对", "观察中", "同时触发"][index])
                 .font(.system(size: 13, weight: .medium)).foregroundStyle(
                   index == m.demoCase ? Color.white : Color.primary
                 )
@@ -356,6 +408,7 @@ struct Console: View {
         Spacer()
         Label("小爱  " + m.nativeLabel, systemImage: "waveform")
       }.font(.system(size: 13, weight: .medium)).monospacedDigit()
+      if renewable { SignalsLine(value: m.s.board) }
       HStack {
         Text("内部音频").font(.headline)
         Spacer()
@@ -384,6 +437,7 @@ struct Console: View {
         phase(3, "双向语音", "唤醒后传给本机，使用本地测试播报。", "arrow.left.arrow.right")
       }
       HStack(spacing: 14) {
+        if renewable { Text("采集 \(m.s.frames)") }
         Label("上行 \(m.s.sent)", systemImage: "arrow.up")
         Label("下行 \(m.s.played)", systemImage: "arrow.down")
         Text("收播重叠 \(m.s.overlap) 帧")
@@ -401,7 +455,7 @@ struct Console: View {
         }
         Button(m.demo ? "关闭预览" : "结束本轮") { m.shutdown() }
       }
-    }.padding(24).frame(width: 620)
+    }.padding(renewable ? 20 : 24).frame(width: renewable ? 682 : 620)
       .background(Color(nsColor: .windowBackgroundColor))
       .tint(accent)
   }
@@ -412,26 +466,34 @@ struct Console: View {
   var model: Supervisor!
   func applicationDidFinishLaunching(_ note: Notification) {
     let args = CommandLine.arguments
-    let demo = args.count != 2 || args[1] != "--paired-panel"
+    let demo = args.count != 2 || args[1] != (renewable ? "--rc7-panel" : "--paired-panel")
     model = Supervisor(demo: demo)
     if args.count == 3 && args[1] == "--render" {
       let root = URL(fileURLWithPath: args[2], isDirectory: true)
-      for index in 0...5 {
+      for index in 0..<(renewable ? 9 : 6) {
         model.preview(index)
         let renderer = ImageRenderer(content: Console(m: model).environment(\.colorScheme, .light))
         renderer.scale = 1.5
         guard let cg = renderer.cgImage,
           let d = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
         else { exit(1) }
-        let u = root.appendingPathComponent("rc6-panel-\(index).png")
+        let u = root.appendingPathComponent((renewable ? "rc7" : "rc6") + "-panel-\(index).png")
         try! d.write(to: u, options: .withoutOverwriting)
       }
       exit(0)
     }
-    window = NSWindow(contentViewController: NSHostingController(rootView: Console(m: model)))
+    let content = Console(m: model)
+    if renewable, let screen = NSScreen.main, screen.visibleFrame.height < 858 {
+      let scroller = ScrollView { content }.frame(
+        width: 702, height: max(400, screen.visibleFrame.height - 80))
+      window = NSWindow(contentViewController: NSHostingController(rootView: scroller))
+    } else {
+      window = NSWindow(contentViewController: NSHostingController(rootView: content))
+    }
     window.styleMask = [.titled, .closable, .miniaturizable]
     window.center()
     window.title = demo ? "OpenSpeaker · RC6 Mac 复测预览" : "OpenSpeaker · RC6 Mac 复测"
+    if renewable { window.title = demo ? "OpenSpeaker · RC7 离线演练" : "OpenSpeaker · RC7 配对与语音" }
     window.isReleasedWhenClosed = false
     window.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
@@ -450,10 +512,41 @@ struct Console: View {
 @main struct ConsoleApp {
   @MainActor static func main() {
     let args = CommandLine.arguments
+    if renewable && args.dropFirst() == ["--check-transcript"] {
+      var count = 0
+      let inspector = Supervisor(demo: false)
+      while let line = readLine() {
+        guard line.utf8.count <= 1024,
+          let snapshot = try? JSONDecoder().decode(Snapshot.self, from: Data(line.utf8)),
+          snapshot.valid && snapshot.epoch >= inspector.s.epoch
+        else { exit(2) }
+        inspector.update(line)
+        count += 1
+        if snapshot.locked || snapshot.mode != 0 || !snapshot.ready {
+          precondition(!(1...3).contains { inspector.canStart($0) })
+        }
+      }
+      if count == 0 { exit(3) }
+      print("PASS", count)
+      return
+    }
     if args.dropFirst() == ["--self-test"] {
       let m = Supervisor(demo: false)
       precondition(!m.canStart(1))
       let mock = Supervisor(demo: true)
+      if renewable {
+        for i in 0...8 where i != 6 {
+          mock.preview(i)
+          precondition(mock.s.valid)
+        }
+        mock.preview(0)
+        var broken = mock.s
+        broken.board = nil
+        precondition(!broken.valid)
+        broken = mock.s
+        broken.board?.sourceMark = 1
+        precondition(!broken.valid)
+      }
       precondition(mock.s.valid && !mock.canStart(3))
       m.update(String(data: try! JSONEncoder().encode(mock.s), encoding: .utf8)!)
       m.accepted = m.names

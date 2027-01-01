@@ -1,5 +1,7 @@
 # OpenSpeaker · 开放音箱
 
+[OH2P RC7 可重复配对](Edge/OH2P/RC7.md)将首次登记和短期邀请分开，分别显示禁麦、解除和原生接管。已在 Mac 与模拟环境验证，真实音箱上的 RC7 仍待测试。
+
 [OH2P RC6 受控语音试验](Edge/OH2P/RC6.md)另行构建，用于验证音箱内部共享收音、临时自定义唤醒与局域网语音。默认关闭，仍需复核实际无线场景。[Mac 回声与按键复核](Edge/OH2P/RC6.md#mac-端回声和按键复核)提供独立的本地测试。
 
 A macOS voice bridge for smart speakers. Local wake words, a USB audio adapter, and two-way voice sessions through a ChatGPT-signed-in Codex client.

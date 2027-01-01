@@ -8,7 +8,7 @@ struct Entry: Equatable, Identifiable {
   var seconds: String { String(format: "+%03d s", time) }
   var detailFault: Bool {
     (95...99).contains(code) || (114...117).contains(code) || (119...131).contains(code)
-      || [103, 104, 108, 109, 133, 134, 137].contains(code)
+      || [103, 104, 108, 109, 133, 134, 137, 140, 141, 144, 147, 149].contains(code)
   }
   var fault: Bool {
     detailFault || (49...60).contains(code) || (70...87).contains(code) || code == 89
@@ -17,7 +17,7 @@ struct Entry: Equatable, Identifiable {
         35, 37, 39, 41, 43, 45, 47, 63,
       ].contains(code)
   }
-  var wait: Bool { [20, 22, 23, 24, 118].contains(code) }
+  var wait: Bool { [20, 22, 23, 24, 118, 139, 148].contains(code) }
   static let names: [Int: String] = [
     1: "USB 诊断接口准备就绪", 2: "进入 S99 状态服务", 3: "诊断主程序已启动",
     4: "开始交叉核对启动分区", 5: "启动参数指明了系统分区名", 6: "启动参数给出了分区编号",
@@ -70,6 +70,12 @@ struct Entry: Equatable, Identifiable {
     134: "未能验证共享音频组件", 135: "已验证共享路由、采集程序和唤醒词表",
     136: "RC6 已配对，等待 Mac 操作", 137: "RC6 受控语音会话已中断",
     138: "RC6 会话正常结束",
+    139: "RC7 已就绪，等待机主发起配对", 140: "设备身份无效或已过期",
+    141: "未能打开临时配对端口", 142: "本次 Mac 邀请已通过核验",
+    143: "已建立认证连接，收音默认关闭", 144: "本轮未完成，已关闭收发",
+    145: "本轮正常结束", 146: "已回到本机等待状态",
+    147: "本轮未能确认禁麦条件", 148: "正在等待匹配的 Mac 邀请",
+    149: "配对窗口关闭，未收到匹配邀请", 150: "已忽略本次开机使用过的邀请",
   ]
 }
 
@@ -158,6 +164,14 @@ struct Timeline {
     // not label a missed or failed stage. Keep the specific failure visible
     // when it is followed by a compatibility code (14, 12, 28 or 43).
     guard complete else { return nil }
+    // USB lists first occurrences only. Explain a failed initial attempt,
+    // without interpreting a historical failure as a live status.
+    if rows.last?.code == 146, rows.contains(where: { $0.code == 144 }),
+      !rows.contains(where: { $0.code == 145 }),
+      let cause = rows.last(where: { $0.code != 144 && isFault($0) })
+    {
+      return cause
+    }
     if rows.last?.fault == true, let specific = rows.first(where: { $0.detailFault }) {
       return specific
     }

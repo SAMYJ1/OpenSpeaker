@@ -12,7 +12,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from Edge.Compact.check_lab import PRESET, compare, read_verified
-from Edge.Compact.measure import BUDGET, LIMIT, MARK, manifest, require, sha, system_info
+from Edge.Compact.measure import (
+    BUDGET,
+    LIMIT,
+    MARK,
+    manifest,
+    require,
+    sha,
+    system_info,
+)
 from Edge.Compact.plain_xz import inspect_plain
 from Edge.OH2P.pair_trial import DEVICE_FILES, verify_material
 
@@ -39,7 +47,12 @@ def local_run(tool, args, folder, *, output=subprocess.DEVNULL):
     subprocess.run(
         [tool, *args],
         cwd=folder,
-        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": str(folder), "TMPDIR": str(folder)},
+        env={
+            "PATH": "/usr/bin:/bin",
+            "LC_ALL": "C",
+            "HOME": str(folder),
+            "TMPDIR": str(folder),
+        },
         check=True,
         timeout=100,
         stdin=subprocess.DEVNULL,
@@ -54,7 +67,15 @@ def tree(tool, volume, pseudo):
     with pseudo.open("xb") as stream:
         local_run(
             tool,
-            ["-processors", "1", "-strict-errors", "-no-progress", "-pf", "-", volume.resolve()],
+            [
+                "-processors",
+                "1",
+                "-strict-errors",
+                "-no-progress",
+                "-pf",
+                "-",
+                volume.resolve(),
+            ],
             pseudo.parent,
             output=stream,
         )
@@ -94,8 +115,14 @@ def checked_master(inputs, folder):
 
 
 def insert_devices(pseudo, destination, entries, files):
+    require(set(files) == DEVICE_FILES)
+    return _insert(pseudo, destination, entries, files)
+
+
+def _insert(pseudo, destination, entries, files):
     require(
-        set(files) == DEVICE_FILES
+        files
+        and set(files) <= DEVICE_FILES
         and all(files.values())
         and sum(map(len, files.values())) <= BUDGET
     )
@@ -123,6 +150,49 @@ def insert_devices(pseudo, destination, entries, files):
     return expected
 
 
+def _pack(inputs, d, expected):
+    (d / "empty").mkdir(mode=0o700)
+    scratch = d / "session.sqfs"
+    args = [
+        d / "empty",
+        scratch,
+        "-pf",
+        d / "session.pf",
+        "-comp",
+        "xz",
+        "-b",
+        "131072",
+        "-no-xattrs",
+        "-exports",
+        "-noappend",
+        "-no-progress",
+        "-processors",
+        "4",
+        "-no-recovery",
+        "-mkfs-time",
+        str(STAMP),
+        "-root-mode",
+        "755",
+        "-root-uid",
+        "0",
+        "-root-gid",
+        "0",
+        "-root-time",
+        str(STAMP),
+    ]
+    local_run(inputs.packer, args, d)
+    require(scratch.is_file() and not scratch.is_symlink() and scratch.stat().st_size <= LIMIT)
+    os.chmod(scratch, 0o600)
+    count, stamp, used = system_info(scratch)
+    raw = scratch.read_bytes()
+    require(len(raw) == (used + 4095) // 4096 * 4096 and not any(raw[used:]))
+    require(count == len(expected) and stamp == STAMP)
+    inspect_plain(raw)
+    actual = tree(inputs.unpacker, scratch, d / "proof.pf")
+    require(actual == expected)
+    return scratch
+
+
 def stage(inputs, device, window, target):
     """Only within temporary_material. Caller owns and closes that context."""
     return _stage(inputs, device, window, target, checked_master, "private-status.squashfs")
@@ -144,45 +214,8 @@ def _stage(inputs, device, window, target, validate, filename):
         require(names == DEVICE_FILES and window.may_start())
         files = {name: (device / name).read_bytes() for name in sorted(DEVICE_FILES)}
         expected = insert_devices(d / "base.pf", d / "session.pf", entries, files)
-        (d / "empty").mkdir(mode=0o700)
-        scratch = d / "session.sqfs"
-        args = [
-            d / "empty",
-            scratch,
-            "-pf",
-            d / "session.pf",
-            "-comp",
-            "xz",
-            "-b",
-            "131072",
-            "-no-xattrs",
-            "-exports",
-            "-noappend",
-            "-no-progress",
-            "-processors",
-            "4",
-            "-no-recovery",
-            "-mkfs-time",
-            str(STAMP),
-            "-root-mode",
-            "755",
-            "-root-uid",
-            "0",
-            "-root-gid",
-            "0",
-            "-root-time",
-            str(STAMP),
-        ]
-        local_run(inputs.packer, args, d)
-        require(scratch.is_file() and not scratch.is_symlink() and scratch.stat().st_size <= LIMIT)
-        os.chmod(scratch, 0o600)
-        count, stamp, used = system_info(scratch)
-        raw = scratch.read_bytes()
-        require(len(raw) == (used + 4095) // 4096 * 4096 and not any(raw[used:]))
-        require(count == len(expected) and stamp == STAMP)
-        inspect_plain(raw)
-        actual = tree(inputs.unpacker, scratch, d / "proof.pf")
-        require(actual == expected and window.may_start())
+        scratch = _pack(inputs, d, expected)
+        require(window.may_start())
         verify_material(root, window, target)
         # Publish only after checking every node. Never replace an existing path.
         os.link(scratch, volume)

@@ -45,6 +45,8 @@ func size(k byte, toDevice bool) int {
 		}
 	} else {
 		switch k {
+		case 'T':
+			return StatusBytes + EvidenceBytes
 		case 'S':
 			return StatusBytes
 		case 'P':

@@ -31,10 +31,17 @@ pkg=github.com/SAMYJ1/OpenSpeaker/Edge/OH2P/audio
 flags=("-s -w -buildid=" "-X $pkg.pcmSHA=$(digest "$target/bin/pcm")"
        "-X $pkg.spotSHA=$(digest "$target/bin/spot-lite")"
        "-X $pkg.wordsSHA=$(digest "$target/kws/profile.bin")")
+tags='oh2p_trial oh2p_voice'
+target_cmd=./cmd/rc6
+case "${OPEN_SPEAKER_PILOT:-6}" in
+  6) ;;
+  7) tags="$tags oh2p_renew"; target_cmd=./cmd/rc7 ;;
+  *) exit 2 ;;
+esac
 cd "$src"
 GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 GOWORK=off GOPROXY=off \
-  go build -trimpath -buildvcs=false -ldflags="${flags[*]}" -tags 'oh2p_trial oh2p_voice' \
-  -o "$target/bin/audio-trial" ./cmd/rc6
+  go build -trimpath -buildvcs=false -ldflags="${flags[*]}" -tags "$tags" \
+  -o "$target/bin/audio-trial" "$target_cmd"
 cd "$target"
 file bin/*
 shasum -a 256 bin/* kws/profile.bin route.conf

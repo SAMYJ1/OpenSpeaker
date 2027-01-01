@@ -151,11 +151,23 @@ const (
 	voiceLink                checkpoint = 136
 	voiceDenied              checkpoint = 137
 	voiceComplete            checkpoint = 138
+	renewIdle                checkpoint = 139
+	renewInvalid             checkpoint = 140
+	inviteUnavailable        checkpoint = 141
+	inviteAccepted           checkpoint = 142
+	renewOnline              checkpoint = 143
+	renewStopped             checkpoint = 144
+	renewDone                checkpoint = 145
+	renewReturned            checkpoint = 146
+	renewNotConfirmed        checkpoint = 147
+	renewWait                checkpoint = 148
+	renewNoMatch             checkpoint = 149
+	renewAlreadySeen         checkpoint = 150
 )
 
 type eventHistory struct {
 	mu      sync.Mutex
-	seen    [voiceComplete + 1]bool
+	seen    [renewAlreadySeen + 1]bool
 	written int
 	save    func(checkpoint)
 }

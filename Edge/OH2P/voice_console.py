@@ -46,6 +46,7 @@ class Operator:
             "detail": state.detail,
             "mask": state.qualified,
             "detected": state.detected,
+            **(self.evidence.details() if hasattr(self.evidence, "details") else {}),
         }
 
     def choose(self, line):
@@ -82,15 +83,37 @@ def request(op, line, encode):
     return (*choose, words) if choose else None
 
 
-async def operate(panel, root, window, target, reply, encode, record=None, *, bind=None):
+async def operate(
+    panel,
+    root,
+    window,
+    target,
+    reply,
+    encode,
+    record=None,
+    *,
+    bind=None,
+    approval=None,
+    network=None,
+):
     """Run one short-lived local panel and one pinned TLS client. No retry.
 
     The caller supplies the private session, keeps the time window alive and
     deletes its own temporary volume after this coroutine has closed.
     """
+    if approval is not None:
+        from Edge.OH2P.renew_host import RenewalPilot, destination
+        from Edge.OH2P.renew_status import PanelHistory
+
+        check(approval.window is window and root is None and target is None)
+        if bind is None:
+            check(network is not None)
+            destination(approval.addr, *network)
+        else:
+            check(bind[0] == "127.0.0.1" and network is None)
     ui = await asyncio.create_subprocess_exec(
         str(panel),
-        "--paired-panel",
+        "--rc7-panel" if approval is not None else "--paired-panel",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
@@ -111,7 +134,11 @@ async def operate(panel, root, window, target, reply, encode, record=None, *, bi
             if record is not None:
                 record(obj)
 
-    pilot = Pilot(notify, reply, evidence=operator.evidence)
+    if approval is not None:
+        operator.evidence = PanelHistory()
+        pilot = RenewalPilot(notify, reply, evidence=operator.evidence)
+    else:
+        pilot = Pilot(notify, reply, evidence=operator.evidence)
 
     async def buttons():
         while True:
@@ -137,14 +164,20 @@ async def operate(panel, root, window, target, reply, encode, record=None, *, bi
 
     tasks = []
     try:
-        host, port = target.rsplit(":", 1)
-        if bind is not None:
-            # Private emulator lab. Only the loopback listener may override
-            # the embedded RFC1918 address. No remote redirection.
-            check(bind[0] == "127.0.0.1")
-            host, port = bind
-        await pilot.listen(root, window, target, host, int(port))
-        tasks = [asyncio.create_task(coro) for coro in [buttons(), countdown(), pilot.done.wait()]]
+        if approval is not None:
+            await pilot.listen(approval, bind=bind)
+            if bind is None:
+                tasks.append(asyncio.create_task(pilot.announce(*network)))
+        else:
+            host, port = target.rsplit(":", 1)
+            if bind is not None:
+                # Isolated emulator tests may only redirect to loopback.
+                check(bind[0] == "127.0.0.1")
+                host, port = bind
+            await pilot.listen(root, window, target, host, int(port))
+        tasks.extend(
+            asyncio.create_task(coro) for coro in [buttons(), countdown(), pilot.done.wait()]
+        )
         complete, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for job in complete:
             job.result()

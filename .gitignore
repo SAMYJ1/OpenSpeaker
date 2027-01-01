@@ -51,3 +51,7 @@ Edge/Transport/Transport
 # Linux loopback lab outputs
 /Edge/Shared/build/
 *.so
+
+# Encrypted per-speaker RC7 ownership stays local
+*.osowner
+**/ops-private/

@@ -11,7 +11,7 @@ import (
 // Consider a stale wake file only as history. A new write is handled as
 // its own priority edge. Neither a neutral LED nor 4 s of quiet arms PCM.
 func voiceSample(at time.Time, r reading) d.Sample {
-	v := d.Sample{At: at}
+	v := d.Sample{At: at, Facts: d.Facts{Mic: r.Mic, Marker: r.Mark, LED: r.Led, Changed: r.Changed, Busy: r.Busy, Inhibit: r.Stop, ReadMS: r.Window}}
 	switch {
 	case r.Mic == 1 || r.Mark == 1 || r.Led == 7:
 		v.Invalid = d.Muted

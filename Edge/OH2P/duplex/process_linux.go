@@ -232,7 +232,7 @@ func (p *Process) Close() byte {
 			p.cancel()
 			<-done
 		}
-		if state := p.control.ProcessState; state != nil && state.ExitCode() >= 11 && state.ExitCode() <= 22 {
+		if state := p.control.ProcessState; state != nil && state.ExitCode() >= 11 && state.ExitCode() <= 23 {
 			code = byte(state.ExitCode())
 		}
 	}

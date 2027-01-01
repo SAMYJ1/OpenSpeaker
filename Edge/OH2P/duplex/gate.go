@@ -150,12 +150,14 @@ func (g *Gate) Trigger(now time.Time, ticket uint32) bool {
 // A full board reading is timed at its source. Edge notifications bypass
 // the slower query path and preempt both local and network data.
 type Sample struct {
+	Facts   Facts
 	At      time.Time
 	Board   Board
 	Invalid Reason
 }
 type Sensors struct {
-	Samples <-chan Sample
-	Edges   <-chan Reason
-	Recheck func() bool
+	Independent bool
+	Samples     <-chan Sample
+	Edges       <-chan Reason
+	Recheck     func() bool
 }

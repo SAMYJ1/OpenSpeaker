@@ -50,6 +50,9 @@ static int unchanged(struct owner *s) {
   ssize_t n = read(s->watch, msg.buf, sizeof(msg.buf));
   if (n < 0 && errno != EAGAIN)
     return 0;
+  /* Never return on the first name alone: a mute and a native wake can
+   * share one read, in either order. Both revoke, with distinct evidence. */
+  int mic = 0, native = 0, policy = 0;
   for (ssize_t i = 0; i < n;) {
     if (n - i < (ssize_t)sizeof(struct inotify_event))
       return 0;
@@ -57,22 +60,25 @@ static int unchanged(struct owner *s) {
     if (!e->len || e->len > (size_t)(n - i - sizeof(*e)) ||
         !memchr(e->name, 0, e->len))
       return 0;
-    if (!strcmp(e->name, "mute")) {
-      s->why = 20;
-      return 0;
-    }
-    if (!strcmp(e->name, "player_wakeup")) {
-      s->why = 21;
-      return 0;
-    }
+    if (!strcmp(e->name, "mute"))
+      mic = 1;
+    if (!strcmp(e->name, "player_wakeup"))
+      native = 1;
     if (!strcmp(e->name, "close_voice_wakeup"))
-      return 0;
+      policy = 1;
     i += sizeof(*e) + e->len;
   }
-  if (!absent("/tmp/mipns/mute")) {
-    s->why = 20;
+  struct stat mute;
+  if (lstat("/tmp/mipns/mute", &mute) == 0)
+    mic = 1;
+  else if (errno != ENOENT)
+    return 0;
+  if (mic || native) {
+    s->why = mic ? (native ? 23 : 20) : 21;
     return 0;
   }
+  if (policy)
+    return 0;
   return absent("/tmp/mipns/close_voice_wakeup") &&
          absent("/data/mipns/disable_voice_support");
 }

@@ -36,6 +36,10 @@ def voice_service():
 
 
 def check_layer(stock, base, pins, inputs):
+    return _check_layer(stock, base, pins, inputs, voice_service())
+
+
+def _check_layer(stock, base, pins, inputs, script):
     require(set(pins) == set(RUNTIME) and pins[ROOT + "route.conf"] == ROUTE_SHA)
     require(isinstance(inputs, VoiceInputs) and inputs.usb_helper_sha256)
     require(len(stock) == 2117 and len(base) == 2132)
@@ -46,10 +50,9 @@ def check_layer(stock, base, pins, inputs):
         require(0 < entry[5] <= limit and entry[6] == pins[path] and entry[7] == 0)
     require(rest.pop(ROOT + "kws", None) == ("D", vol.STAMP, "755", 0, 0))
     require(rest.get(PROGRAM, ())[6:7] == (inputs.program_sha256,))
-    entry = voice_service()
     prefix = ("R", vol.STAMP, "755", 0, 0)
-    require(rest.get(SERVICE) == prefix + (len(entry), sha(entry), 0))
-    # Check the exact RC6 service above. Then re-use the strict RC5 layout
+    require(rest.get(SERVICE) == prefix + (len(script), sha(script), 0))
+    # Check the exact version-specific service above. Then re-use the strict RC5 layout
     # validator on the common subset including every single factory path.
     orig = Path(__file__).with_name("trial_service").read_bytes()
     old = usb.service_script(orig)
@@ -60,6 +63,10 @@ def check_layer(stock, base, pins, inputs):
 
 
 def checked_voice(inputs, folder):
+    return _checked_voice(inputs, folder, check_layer)
+
+
+def _checked_voice(inputs, folder, validate):
     a = read_verified(inputs.factory, inputs.factory_sha256, original=True)
     b = read_verified(inputs.master, inputs.master_sha256)
     count, stamp, used = system_info(inputs.master)
@@ -77,7 +84,7 @@ def checked_voice(inputs, folder):
     master = folder / "master.sqfs"
     master.write_bytes(b)
     base = vol.tree(inputs.unpacker, master, folder / "base.pf")
-    check_layer(stock, base, dict(inputs.runtime), inputs)
+    validate(stock, base, dict(inputs.runtime), inputs)
     return base
 
 

@@ -28,18 +28,19 @@ class Fault(Exception):
 
 def check(ok):
     if not ok:
-        raise Fault("RC6 会话已安全停止")
+        raise Fault("音箱会话已安全停止")
 
 
 class PacketStream:
-    def __init__(self, reader, writer):
+    def __init__(self, reader, writer, *, uplink=UPLINK):
+        self.uplink = uplink
         self.reader, self.writer = reader, writer
         self.sent = self.got = 0
 
     async def read(self):
         packet = await self.reader.readexactly(HEADER.size)
         kind, seq, epoch, size = HEADER.unpack(packet)
-        check(UPLINK.get(kind) == size and 0 < epoch and self.got == seq < 65536)
+        check(self.uplink.get(kind) == size and 0 < epoch and self.got == seq < 65536)
         self.got += 1
         return kind, epoch, await self.reader.readexactly(size)
 
@@ -148,6 +149,9 @@ class Conversation:
 
 
 class Pilot:
+    protocol = PROTOCOL
+    uplink = UPLINK
+
     def __init__(self, notify, respond=None, *, evidence=None):
         self.evidence = evidence or Evidence()
         self.notify, self.respond = notify, respond
@@ -217,9 +221,13 @@ class Pilot:
         else:
             self.done.set()
 
+    def _status(self, kind, epoch, data):
+        check(kind == b"S")
+        return Indicator.decode(epoch, data)
+
     def receive(self, kind, epoch, data):
-        if kind == b"S":
-            s = Indicator.decode(epoch, data)
+        if kind in (b"S", b"T"):
+            s = self._status(kind, epoch, data)
             check(not self.state or s.epoch >= self.state.epoch)
             self.evidence.update(s)
             if self.evidence.locked or (self.voice and (s.mode != Listen or s.why != 4)):
@@ -286,10 +294,13 @@ class Pilot:
 
     async def listen(self, root, window, target, host="127.0.0.1", port=0):
         verify_material(root, window, target)
+        return await self._listen(root / "host", window, target, host, port)
+
+    async def _listen(self, folder, window, target, host, port):
         check(host == "127.0.0.1" or target == f"{address(host)}:{port}")
         check(self.server is None and not self.claimed and window.may_start())
-        tls, pin = context(root / "host")
-        tls.set_alpn_protocols([PROTOCOL])
+        tls, pin = context(folder)
+        tls.set_alpn_protocols([self.protocol])
 
         async def accept(reader, writer):
             peer = writer.get_extra_info("ssl_object")
@@ -298,14 +309,14 @@ class Pilot:
                 or self.done.is_set()
                 or not window.may_start()
                 or not peer
-                or peer.selected_alpn_protocol() != PROTOCOL
+                or peer.selected_alpn_protocol() != self.protocol
                 or peer.getpeercert(True) != pin
             ):
                 writer.close()
                 return
             self.claimed = True
             self.server.close()
-            self.wire = PacketStream(reader, writer)
+            self.wire = PacketStream(reader, writer, uplink=self.uplink)
             job = asyncio.create_task(self.beat(window))
 
             def ended(_):
