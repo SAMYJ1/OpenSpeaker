@@ -14,7 +14,7 @@ import (
 func TestBeforeNetworkIsDiagnosable(t *testing.T) {
 	var got []checkpoint
 	history.save = func(c checkpoint) { got = append(got, c) }
-	defer func() { history.save = nil; history.seen = [64]bool{} }()
+	defer func() { history = eventHistory{} }()
 	g := grant{"10.0.0.9:48527", 1740000000, 1740000900}
 	r := readiness{}
 	for _, v := range []int64{0, 1, 3, 1740000001, 1740000002, 1740000003, 1740000901} {

@@ -71,7 +71,8 @@ func Main() {
 	note(entered)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	check := new(slotGuard).matchedSystem
+	guard := slotGuard{inspect: inspectDirectory}
+	check := guard.matchedSystem
 	err := runTrial(ctx, grantRoot, check, func(ctx context.Context, w io.Writer) error {
 		if !check() {
 			note(recheckFailed)

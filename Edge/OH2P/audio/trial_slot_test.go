@@ -5,6 +5,7 @@ package audio
 import (
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -53,7 +54,8 @@ const romMount = "32 41 31:8 / /rom ro,relatime - squashfs /dev/mtdblock8 ro"
 
 func confirmedFixture(cmd string, src map[string]string) bool {
 	return slotWithEvidence([]byte(cmd), func(id string) bool {
-		return numericMTD(id, func(name string) string { return src[name] })
+		g := fixtureGuard(strings.Contains(src[mountPath], " - overlay "))
+		return g.confirm(id, func(name string) string { return src[name] })
 	})
 }
 func TestMountRequiresSingleReadonlyOrigin(t *testing.T) {
@@ -230,12 +232,13 @@ func TestLiveMountReplacedDuringProof(t *testing.T) {
 }
 
 func numericMTD(id string, read func(string) string) bool {
-	return new(slotGuard).confirm(id, read)
+	guard := fixtureGuard(false)
+	return guard.confirm(id, read)
 }
 
 func TestIdentityAcrossRechecks(t *testing.T) {
 	src := slotFixture()
-	var g slotGuard
+	g := fixtureGuard(false)
 	read := func(k string) string { return src[k] }
 	if !g.confirm("/dev/root", read) {
 		t.Fatal("valid initial state")

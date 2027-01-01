@@ -146,7 +146,7 @@ final class Monitor: ObservableObject {
     if !showingDemo && status != 64 {
       switch status {
       case 0: return "仅查找 OH2P。未连接时也可以用离线回放查看示例。"
-      case 1: return "原厂系统和 RC1 都没有日志接口。RC2 或 RC3 回退到音频模式时也会显示此状态。"
+      case 1: return "原厂系统和 RC1 都没有日志接口。诊断版回退到音频模式时也会显示此状态。"
       case 2: return "检测到专用接口。等设备时间推进后，再显示本轮记录。"
       case 3: return "为避免读错设备，已停止打开接口。"
       case 4: return "未找到预期的单向接口。未占用音频设备。"
@@ -163,7 +163,17 @@ final class Monitor: ObservableObject {
     switch key {
     case 1: caption = "只看到 USB 准备记录。若持续没有 S99，检查启动服务是否被调度。"
     case 2: caption = "看到 S99 入口，尚未看到主程序进入。优先检查程序加载与进程启动。"
-    case 4, 5, 6, 7, 8, 61, 62:
+    case 70:
+      caption = "只能接受完整只读系统。子目录挂载不能作为第 0 组的证明。"
+    case 71, 72, 73, 74, 75, 76:
+      caption = "底层必须是只读 SquashFS。即使两个标志都为只读，文件系统类型不符也会停止。"
+    case 77, 78, 79, 80, 87:
+      caption = "挂载点、超级块和内核从目录读到的状态都必须确认只读。请勿修改挂载标志。"
+    case 81, 82:
+      caption = "无法唯一关联当前根目录和底层系统。不会从多条记录中任意选择一条。"
+    case 83, 84, 85, 86, 89:
+      caption = "无法用实际打开的目录印证挂载记录，检查已停止。未输出原始路径和设备编号。"
+    case 4, 5, 6, 7, 8, 61, 62, 64, 65, 66, 67, 68, 69, 88, 90, 91, 92, 93:
       caption = "正在核对只读挂载、分区表和设备信息。步骤 10 表示第 0 组已确认。"
     case 9, 19, 49:
       caption = "停止使用未识别或格式异常的启动参数。只记录类别，不显示实际参数。"

@@ -9,7 +9,7 @@ struct Readout: View {
         Image(systemName: "cable.connector").font(.system(size: 19, weight: .semibold))
           .foregroundStyle(.teal)
         Text("启动诊断").font(.title2.weight(.semibold))
-        Text("OH2P · RC3").font(.caption.monospaced().weight(.medium)).foregroundStyle(.secondary)
+        Text("OH2P · RC4").font(.caption.monospaced().weight(.medium)).foregroundStyle(.secondary)
         Spacer()
         Picker("来源", selection: Binding(get: { model.mode }, set: { model.select($0) })) {
           Text("真实 USB").tag(Mode.live)
@@ -50,6 +50,21 @@ struct Readout: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(17)
       .background(model.color.opacity(0.085), in: RoundedRectangle(cornerRadius: 14))
+      if !model.timeline.mountDetails.isEmpty {
+        HStack(spacing: 10) {
+          ForEach(model.timeline.mountDetails, id: \.title) { item in
+            VStack(alignment: .leading, spacing: 4) {
+              Text(item.title).font(.caption).foregroundStyle(.secondary)
+              Text(item.value).font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(item.warning ? Color.orange : Color.primary)
+                .lineLimit(1).minimumScaleFactor(0.82)
+            }.frame(maxWidth: .infinity, alignment: .leading).accessibilityElement(
+              children: .combine)
+          }
+        }.padding(.horizontal, 15).padding(.vertical, 11)
+          .background(
+            Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
+      }
       HStack {
         Text("启动记录").font(.headline)
         if !model.timeline.rows.isEmpty {
@@ -120,7 +135,7 @@ struct Readout: View {
         model.showingDemo ? "离线回放只显示虚拟机数据，不代表音箱的实际状态。" : "仅从专用接口读取步骤码。开机初期输出约 6 分钟，记录保留在当前窗口。",
         systemImage: "lock.shield"
       ).font(.caption).foregroundStyle(.secondary)
-    }.padding(22).frame(minWidth: 640, minHeight: 535).background(
+    }.padding(22).frame(minWidth: 640, minHeight: 612).background(
       Color(nsColor: .windowBackgroundColor))
   }
 }
@@ -145,11 +160,11 @@ struct BootViewer: App {
     }
   }
   var body: some Scene {
-    Window("OpenSpeaker · RC3 USB 启动诊断", id: "startup") {
+    Window("OpenSpeaker · RC4 USB 启动诊断", id: "startup") {
       Readout(model: model)
         .onAppear { model.select(.live) }
         .onDisappear { model.pauseIfLive() }
-    }.defaultSize(width: 710, height: 612).windowResizability(.contentMinSize)
+    }.defaultSize(width: 710, height: 710).windowResizability(.contentMinSize)
   }
 }
 extension Monitor {

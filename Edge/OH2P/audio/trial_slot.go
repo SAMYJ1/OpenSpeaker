@@ -110,22 +110,6 @@ func decimal(s string, bits int) bool {
 	return err == nil && strconv.FormatUint(n, 10) == s
 }
 
-func readOnly(options string) bool {
-	found := false
-	for _, opt := range strings.Split(options, ",") {
-		switch opt {
-		case "ro":
-			if found {
-				return false
-			}
-			found = true
-		case "rw", "":
-			return false
-		}
-	}
-	return found
-}
-
 // OpenWrt fstools may mount the overlay first (lowerdir=/) and then
 // pivot the old read-only root to /rom. Do not accept a different lower
 // layer, a list of layers, or an unrelated writable directory.
@@ -144,82 +128,20 @@ func overlayLayout(source, options string) bool {
 	if dir["lowerdir"] == "/rom" {
 		return true
 	}
+	// The temporary RAM pivot uses the upper directory as its source label.
+	if source == "overlayfs:/tmp/root/root" && dir["lowerdir"] == "/" &&
+		dir["upperdir"] == "/tmp/root/root" && dir["workdir"] == "/tmp/root/work" {
+		note(tempPivot)
+		return true
+	}
 	prefix, ok := strings.CutPrefix(source, "overlayfs:")
 	return ok && (prefix == "/overlay" || prefix == "/tmp/root") && dir["lowerdir"] == "/" &&
 		dir["upperdir"] == prefix+"/upper" && dir["workdir"] == prefix+"/work"
 }
 
-type mountIdentity struct {
-	number, rootID, romID string
-}
-
-// One per diagnostic run. The very first identity is pinned until the process
-// exits, including the checks immediately before dialing and observation.
-type slotGuard struct{ first mountIdentity }
-
-// Link the actual mount to the kernel block major/minor. For overlay,
-// /rom must be a unique direct child of the overlay root.
-func mountedSystem(raw string) (mountIdentity, bool) {
-	if raw == "" {
-		note(mountUnavailable)
-		return mountIdentity{}, false
-	}
-	root, rom, romParent := "", "", ""
-	overlay := false
-	num := ""
-	for _, line := range strings.Split(raw, "\n") {
-		a, b, ok := strings.Cut(line, " - ")
-		left, right := strings.Fields(a), strings.Fields(b)
-		if !ok || len(left) < 6 || len(right) != 3 || !decimal(left[0], 32) || !decimal(left[1], 32) || left[0] == "0" {
-			return mountIdentity{}, rejectSlot(mountAmbiguous)
-		}
-		switch left[4] {
-		case "/":
-			if root != "" {
-				return mountIdentity{}, rejectSlot(mountAmbiguous)
-			}
-			root = left[0]
-			if right[0] == "overlay" {
-				overlay = true
-				if left[3] != "/" || !overlayLayout(right[1], right[2]) {
-					return mountIdentity{}, rejectSlot(mountAmbiguous)
-				}
-				continue
-			}
-		case "/rom":
-			if rom != "" {
-				return mountIdentity{}, rejectSlot(mountAmbiguous)
-			}
-			rom, romParent = left[0], left[1]
-		default:
-			continue
-		}
-		if num != "" {
-			return mountIdentity{}, rejectSlot(mountAmbiguous)
-		}
-		if left[3] != "/" || right[0] != "squashfs" || !readOnly(left[5]) || !readOnly(right[2]) {
-			return mountIdentity{}, rejectSlot(mountNotImmutable)
-		}
-		minor, found := strings.CutPrefix(left[2], "31:")
-		if !found || !indexOK(minor) || (right[1] != "/dev/root" && right[1] != "/dev/mtdblock"+minor) {
-			return mountIdentity{}, rejectSlot(mountDeviceConflict)
-		}
-		num = minor
-	}
-	if root == "" || num == "" || overlay != (rom != "") || (overlay && (romParent != root || rom == root)) {
-		return mountIdentity{}, rejectSlot(mountAmbiguous)
-	}
-	if overlay {
-		note(overlayConfirmed)
-	} else {
-		note(directConfirmed)
-	}
-	return mountIdentity{num, root, rom}, true
-}
-
 func (g *slotGuard) confirm(id string, read func(string) string) bool {
 	const path = "/proc/self/mountinfo"
-	first, ok := mountedSystem(read(path))
+	first, ok := g.mountedSystem(read(path))
 	num := first.number
 	if !ok {
 		return false
@@ -242,7 +164,7 @@ func (g *slotGuard) confirm(id string, read func(string) string) bool {
 	case dev != "31:"+num:
 		return rejectSlot(sysWrongDevice)
 	}
-	after, ok := mountedSystem(read(path))
+	after, ok := g.mountedSystem(read(path))
 	if !ok || after != first || (g.first.number != "" && g.first != first) {
 		return rejectSlot(slotChanged)
 	}

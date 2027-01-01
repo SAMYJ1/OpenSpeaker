@@ -3,8 +3,8 @@ import Foundation
 @main
 struct ReaderTests {
   @MainActor static func main() throws {
-    guard Set(Entry.names.keys) == Set(1...63) else {
-      print("FAIL: RC3 step labels missing")
+    guard Set(Entry.names.keys) == Set(1...93) else {
+      print("FAIL: RC4 step labels missing")
       exit(1)
     }
     for n in [9, 19, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 63] {
@@ -34,7 +34,52 @@ struct ReaderTests {
       "rc3-tls": 37,
       "rc3-timeout": 26,
     ]
-    precondition(demo.count == expected.count + rc3.count)
+    let rc4 = [
+      "rc4-rom-memory": 72,
+      "rc4-active": 44,
+      "rc4-subtree": 70,
+      "rc4-rom-ro-memory": 72,
+      "rc4-bad-pivot": 81,
+      "rc4-other-mounted": 56,
+      "rc4-numeric": 53,
+      "rc4-short": 57,
+      "rc4-missing-table": 54,
+      "rc4-missing-sys": 58,
+      "rc4-tls": 37,
+      "rc4-timeout": 26,
+    ]
+    precondition(demo.count == expected.count + rc3.count + rc4.count)
+    for (id, code) in rc4 {
+      guard let scene = demo.first(where: { $0.id == id }), let t = scene.timeline, t.complete,
+        t.diagnosis?.code == code
+      else {
+        print("FAIL: wrong reason", id)
+        exit(1)
+      }
+      precondition(t.mountDetails.count == 5)
+      let model = Monitor()
+      for packet in scene.packets { model.consume(64, packet) }
+      precondition(
+        model.timeline.complete && model.status == 64 && model.heading == Entry.names[code])
+      if id == "rc4-active" {
+        precondition(
+          t.rows.map { $0.code } == [
+            1, 2, 3, 4, 8, 64, 67, 69, 66, 93, 90, 91, 92, 88, 61, 10, 16, 18, 48, 25, 31, 32, 36,
+            38, 40, 42, 44,
+          ])
+        precondition(!t.mountDetails.contains { $0.warning })
+      }
+      if id == "rc4-rom-memory" {
+        precondition(t.mountDetails.map { $0.warning } == [false, false, true, true, true])
+        precondition(t.rows.suffix(2).map { $0.code } == [52, 12])
+      }
+      if id == "rc4-rom-ro-memory" {
+        precondition(t.mountDetails.map { $0.warning } == [false, false, true, false, false])
+      }
+      if id == "rc4-subtree" {
+        precondition(t.mountDetails.map { $0.warning } == [false, true, false, false, false])
+      }
+    }
     for (id, code) in expected.merging(rc3, uniquingKeysWith: { a, _ in a }) {
       precondition(demo.first { $0.id == id }?.timeline?.diagnosis?.code == code, id)
     }
@@ -45,7 +90,9 @@ struct ReaderTests {
     precondition(frames.count == finished.packets.count && tails.count >= 2)
     var partial = Timeline()
     for page in tails { precondition(partial.accept(page)) }
-    precondition(partial.fresh && !partial.complete && partial.diagnosis == nil)
+    precondition(
+      partial.fresh && !partial.complete && partial.diagnosis == nil && partial.mountDetails.isEmpty
+    )
     // A disconnected viewer may receive page two before page one.
     var complete = Timeline()
     let pages = [tails.first!, head, tails.last!].sorted { $0.second < $1.second }
@@ -57,6 +104,10 @@ struct ReaderTests {
     for bytes in stopped.packets { m.consume(64, bytes) }
     precondition(m.status == 64 && m.timeline.rows.suffix(3).map { $0.code } == [53, 14, 12])
     precondition(m.heading == Entry.names[53] && m.timeline.diagnosis?.fault == true)
+    precondition(m.timeline.mountDetails.isEmpty)
+    for c in [70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 89] {
+      precondition(Entry(id: 0, time: 0, code: c).fault)
+    }
     let sample = demo.first { $0.id == "tls" }!.packets
     let model = Monitor()
     model.consume(64, sample[0])
