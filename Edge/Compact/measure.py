@@ -16,7 +16,10 @@ import tempfile
 from collections import Counter
 from pathlib import Path, PurePosixPath
 
-from plain_xz import inspect_plain
+if __package__:
+    from .plain_xz import inspect_plain
+else:
+    from plain_xz import inspect_plain
 
 LIMIT = 40 * 1024 * 1024
 # Use a random-looking reservation large enough for a test identity and settings.

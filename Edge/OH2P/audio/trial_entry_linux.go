@@ -14,14 +14,23 @@ import (
 
 func matchedSystem() bool {
 	b, err := os.ReadFile("/proc/cmdline")
-	return err == nil && firstSlot(b) && staticMatch(readStatic)
+	return err == nil && slotWithEvidence(b, liveMTD) && staticMatch(readStatic)
 }
 func runTrial(ctx context.Context, dir string, check func() bool, collect func(context.Context, io.Writer) error) error {
 	if !check() {
 		return denied
 	}
-	p, cfg, err := config(dir, time.Now())
+	permit, err := readGrant(dir)
 	if err != nil {
+		return denied
+	}
+	// Never hold the boot sequence. This check is in the service process,
+	// not in the init script. No wall-clock updates and no connection retries.
+	if err := awaitReady(ctx, permit, localReady); err != nil {
+		return err
+	}
+	p, cfg, err := config(dir, time.Now())
+	if err != nil || permit != p || !check() || !localReady(p) {
 		return denied
 	}
 	return sendOnce(ctx, p, cfg, collect)

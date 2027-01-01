@@ -31,14 +31,24 @@ type grant struct {
 	Until    int64  `json:"not_after"`
 }
 
-func (g grant) valid(now time.Time) bool {
-	a, e := netip.ParseAddrPort(g.Endpoint)
-	if e != nil || !a.Addr().Is4() || !a.Addr().IsPrivate() || a.Port() < 1024 {
-		return false
-	}
-	n := now.Unix()
-	return g.Start >= n-900 && g.Start <= n && g.Until >= n+100 && g.Until <= g.Start+900
+// Match the host admission margin. Once admitted, a running observation
+// may finish inside the permit but may never cross either time boundary.
+const admissionMargin = 110
+
+func (g grant) wellFormed() bool {
+	a, err := netip.ParseAddrPort(g.Endpoint)
+	return err == nil && a.Addr().Is4() && a.Addr().IsPrivate() && a.Port() >= 1024 &&
+		a.String() == g.Endpoint && g.Start > 0 && g.Until > g.Start && g.Until-g.Start <= 900 &&
+		g.Until-g.Start >= 120
 }
+func (g grant) active(now time.Time) bool {
+	n := now.Unix()
+	return g.wellFormed() && n >= g.Start && n < g.Until
+}
+func (g grant) valid(now time.Time) bool {
+	return g.active(now) && now.Unix() < g.Until-admissionMargin
+}
+
 func readPrivate(path string) []byte {
 	f, e := os.Lstat(path)
 	if e != nil || !f.Mode().IsRegular() || f.Mode().Perm()&0077 != 0 {
@@ -46,20 +56,37 @@ func readPrivate(path string) []byte {
 	}
 	return readStatic(path, 16384)
 }
-func config(dir string, now time.Time) (grant, *tls.Config, error) {
+func readGrant(dir string) (grant, error) {
 	var p grant
-	f, e := os.Lstat(dir)
-	if e != nil || !f.IsDir() || f.Mode().Perm()&0022 != 0 {
-		return p, nil, denied
+	f, err := os.Lstat(dir)
+	if err != nil || !f.IsDir() || f.Mode().Perm()&0077 != 0 {
+		return p, denied
 	}
-	read := func(s string) []byte { return readPrivate(filepath.Join(dir, s)) }
-	raw := read("permit.json")
+	raw := readPrivate(filepath.Join(dir, "permit.json"))
 	m := object(raw)
-	if len(m) != 3 || json.Unmarshal(raw, &p) != nil || !p.valid(now) {
+	if len(m) != 3 || m["endpoint"] == nil || m["not_before"] == nil || m["not_after"] == nil ||
+		json.Unmarshal(raw, &p) != nil || !p.wellFormed() {
+		return grant{}, denied
+	}
+	return p, nil
+}
+
+func (g grant) matches(cert *x509.Certificate) bool {
+	return cert != nil && cert.NotBefore.Unix() == g.Start && cert.NotAfter.Unix() == g.Until
+}
+
+func config(dir string, now time.Time) (grant, *tls.Config, error) {
+	p, err := readGrant(dir)
+	if err != nil || !p.valid(now) {
 		return grant{}, nil, denied
 	}
+	read := func(s string) []byte { return readPrivate(filepath.Join(dir, s)) }
 	cert, e := tls.X509KeyPair(read("device.pem"), read("device.key"))
 	if e != nil {
+		return grant{}, nil, denied
+	}
+	leaf, e := x509.ParseCertificate(cert.Certificate[0])
+	if e != nil || !p.matches(leaf) || leaf.VerifyHostname("device.openspeaker.local") != nil {
 		return grant{}, nil, denied
 	}
 	roots := x509.NewCertPool()
@@ -67,7 +94,8 @@ func config(dir string, now time.Time) (grant, *tls.Config, error) {
 		return grant{}, nil, denied
 	}
 	pin := read("host.der")
-	if len(pin) == 0 {
+	peer, e := x509.ParseCertificate(pin)
+	if e != nil || !p.matches(peer) || peer.VerifyHostname("host.openspeaker.local") != nil {
 		return grant{}, nil, denied
 	}
 	cfg := &tls.Config{
@@ -86,6 +114,10 @@ func config(dir string, now time.Time) (grant, *tls.Config, error) {
 // Only unambiguous, exact names in known boot selection fields count.
 // Unrecognized block numbers or an ambiguous hint do not permit a trial.
 func firstSlot(raw []byte) bool {
+	return slotWithEvidence(raw, nil)
+}
+
+func slotWithEvidence(raw []byte, numericRoot func(string) bool) bool {
 	if len(raw) == 0 || len(raw) > 16384 {
 		return false
 	}
@@ -97,7 +129,7 @@ func firstSlot(raw []byte) bool {
 			continue
 		}
 		switch k {
-		case "root", "ubi.mtd", "boot_part", "boot_source":
+		case "root", "ubi.mtd", "boot_part", "boot_source", "androidboot.slot_suffix", "androidboot.slot":
 			if seen[k] {
 				return false
 			}
@@ -112,8 +144,14 @@ func firstSlot(raw []byte) bool {
 				case "system0", "/dev/mtd/by-name/system0", "/dev/block/by-name/system0", "ubi0:system0":
 					system = true
 				default:
-					return false
+					if k != "root" || numericRoot == nil || !numericRoot(id) {
+						return false
+					}
+					system = true
 				}
+			case "androidboot.slot_suffix", "androidboot.slot":
+				// No established mapping to the two vendor slots.
+				return false
 			case "boot_part", "boot_source":
 				if id != "boot0" && id != "system0" {
 					return false
@@ -124,9 +162,15 @@ func firstSlot(raw []byte) bool {
 	return system
 }
 
-type timeoutWriter struct{ c net.Conn }
+type timeoutWriter struct {
+	c     net.Conn
+	grant grant
+}
 
 func (w timeoutWriter) Write(b []byte) (int, error) {
+	if !w.grant.active(time.Now()) {
+		return 0, denied
+	}
 	if err := w.c.SetWriteDeadline(time.Now().Add(800 * time.Millisecond)); err != nil {
 		return 0, err
 	}
@@ -164,5 +208,8 @@ func sendOnce(parent context.Context, p grant, cfg *tls.Config, collect func(con
 		_, _ = conn.Read(extra[:])
 		cancel()
 	}()
-	return collect(ctx, timeoutWriter{conn})
+	if !p.active(time.Now()) {
+		return denied
+	}
+	return collect(ctx, timeoutWriter{conn, p})
 }

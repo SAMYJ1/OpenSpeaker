@@ -97,3 +97,46 @@ func TestWatchShortMuteAndRepeatedWake(t *testing.T) {
 		t.Fatal("lost directory not detected")
 	}
 }
+
+func TestReadOnlyNamedMTD(t *testing.T) {
+	src := map[string]string{
+		"/sys/class/mtd/mtd8/name":       "system0",
+		"/sys/class/mtd/mtd8/size":       "41943040",
+		"/sys/class/block/mtdblock8/dev": "31:8",
+		"/proc/mtd":                      "mtd8: 02800000 00020000 \"system0\"\nmtd9: 02800000 00020000 \"system1\"",
+		"/proc/self/mountinfo":           "32 1 31:8 / / ro,relatime - squashfs /dev/root ro",
+	}
+	test := func(v string) bool {
+		return slotWithEvidence([]byte(v), func(s string) bool { return numericMTD(s, func(p string) string { return src[p] }) })
+	}
+	ok := "root=/dev/mtdblock8 ro boot_part=boot0"
+	if !test(ok) {
+		t.Fatal("three matching sources not recognized")
+	}
+	for _, v := range []string{"root=/dev/mtdblock9", "root=/dev/mtdblock08", ok + " boot_source=boot1", ok + " androidboot.slot_suffix=_b", ok + " root=system1", "root=/dev/mtdblock../8"} {
+		if test(v) {
+			t.Fatalf("ambiguous %q", v)
+		}
+	}
+	for field, old := range src {
+		delete(src, field)
+		if test(ok) {
+			t.Fatal("missing field", field)
+		}
+		src[field] = old
+	}
+	for field, v := range map[string]string{
+		"/sys/class/mtd/mtd8/name":       "system1",
+		"/sys/class/mtd/mtd8/size":       "41000000",
+		"/sys/class/block/mtdblock8/dev": "31:9",
+		"/proc/mtd":                      "mtd8: 02800000 00020000 \"system1\"",
+		"/proc/self/mountinfo":           "32 1 31:8 / / rw,relatime - squashfs /dev/root rw",
+	} {
+		old := src[field]
+		src[field] = v
+		if test(ok) {
+			t.Fatal("conflict", field)
+		}
+		src[field] = old
+	}
+}

@@ -14,8 +14,12 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from measure import BUDGET, LIMIT, read_entries, require, sha, system_info
-from plain_xz import inspect_plain
+if __package__:
+    from .measure import BUDGET, LIMIT, read_entries, require, sha, system_info
+    from .plain_xz import inspect_plain
+else:
+    from measure import BUDGET, LIMIT, read_entries, require, sha, system_info
+    from plain_xz import inspect_plain
 
 PRESET = "opt/openspeaker"
 SERVICE = "etc/init.d/openspeaker-check"

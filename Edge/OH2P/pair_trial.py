@@ -25,8 +25,8 @@ from Edge.OH2P.receive_trial import PROTOCOL, OneTrial, address, context
 from Edge.Tools.pair import issue
 
 WINDOW = 900
-# The device refuses to start when less than 100 s remain. Allow 10 s
-# extra for network setup and clock skew. Never extend a grant on retry.
+# The receiver and current device both reserve enough time for connection
+# setup and a complete 90-second observation. Never extend a grant on retry.
 START_MARGIN = 110
 DEVICE_FILES = frozenset({"ca.pem", "device.pem", "device.key", "host.der", "permit.json"})
 HOST_FILES = frozenset({"ca.pem", "host.pem", "host.key", "device.der"})
@@ -149,13 +149,18 @@ async def wait_once(receiver, window):
         return report
 
 
-async def receive_once(host, port, staged):
-    """Expose only the device half after the chosen local address is bound."""
+async def receive_once(host, port, staged, *, prepare=None):
+    """Do all offline work before listening. Publish once, only after binding."""
     with temporary_material(host, port) as (root, window):
+        payload = root / "device"
+        if prepare is not None:
+            payload = prepare(payload, window, endpoint(host, port))
+            check(window.may_start())
         receiver = OneTrial(root / "host", may_start=window.may_start)
         try:
             await receiver.listen(host, port)
-            staged(root / "device", window)
+            check(window.may_start())
+            staged(payload, window)
             return await wait_once(receiver, window)
         finally:
             await receiver.close()
