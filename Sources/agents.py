@@ -178,7 +178,7 @@ class AcpClient:
             "initialize",
             {
                 "protocolVersion": 1,
-                "clientInfo": {"name": "openspeaker", "version": "0.4.0"},
+                "clientInfo": {"name": "openspeaker", "version": "0.4.1"},
                 "clientCapabilities": {
                     "fs": {"readTextFile": False, "writeTextFile": False},
                     "terminal": False,

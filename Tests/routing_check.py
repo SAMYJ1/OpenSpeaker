@@ -30,6 +30,9 @@ class Segments:
     def empty(self):
         return not self.chunks
 
+    def clear(self):
+        self.chunks.clear()
+
     async def connect(self):
         self.active = True
         self.signal("ready", "")

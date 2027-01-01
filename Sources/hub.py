@@ -42,10 +42,12 @@ class Hub:
         self.destination = None
 
     def request_handoff(self, name):
-        if not self.engine or self.stop.is_set():
+        if not self.engine or self.stop.is_set() or self.engine.ended or self.engine.stock_busy:
+            return False
+        if self.engine.can_send and not self.engine.can_send():
             return False
         self.destination = name
-        self.engine.ended = True
+        self.engine.release_audio()
         self.stop.set()
         return True
 
@@ -92,8 +94,7 @@ class Hub:
             if voice not in ("codex", "melo"):
                 raise BridgeError("请先选择语音引擎。")
             local = voice == "melo"
-            if local:
-                rec = await asyncio.to_thread(Recognizer, lib, ASSETS / "asr")
+            rec = await asyncio.to_thread(Recognizer, lib, ASSETS / "asr")
             if local and config.get("duplex", True):
                 turns = await asyncio.to_thread(TurnModel, lib, ASSETS / "intent")
             if local:
@@ -144,6 +145,7 @@ class Hub:
                 duplex=Duplex() if not local or config.get("duplex", True) else None,
                 overlap_recognizer=rec,
                 turn_model=turns,
+                stock_recognizer=rec,
                 live_class=factory,
             )
             self.engine = e
@@ -151,15 +153,27 @@ class Hub:
                 return
             io.open()
             self.send("device", True)
+            self.send("state", "warming")
+            deadline = time.monotonic() + 1.8
+            while not io.can_send():
+                io.check_input(poll=True)
+                if self.stop.is_set():
+                    return
+                if time.monotonic() > deadline:
+                    raise BridgeError("USB 音箱未开始收音，请检查禁麦灯和连接。")
+                await asyncio.sleep(0.01)
             e.start()
-            start = prev = check = level = time.monotonic()
+            start = prev = check = level = mute_check = time.monotonic()
             limit = max(15, min(3600, int(config.get("limit", 900))))
             peak = 0
             live_time = 0
             while not self.stop.is_set():
                 now = time.monotonic()
+                if now - mute_check >= 0.05:
+                    io.check_input(poll=True)
+                    mute_check = now
                 if now - check > 0.55:
-                    if not io.alive() or now - prev > 3.5:
+                    if not io.alive():
                         raise BridgeError("USB 音箱连接已断开或收音暂停。")
                     check = now
                 if now - start >= limit:
@@ -171,6 +185,8 @@ class Hub:
                     prev = now
                     peak = max(peak, max(map(abs, memoryview(b).cast("h")), default=0))
                     e.frame(b)
+                if now - prev > (1.5 if prev == start else 0.5):
+                    raise BridgeError("USB 音箱没有返回声音，已停止监听。请检查连接和禁麦灯。")
                 await e.tick()
                 if now - level >= 0.15:
                     if e.live and not local:
@@ -193,6 +209,10 @@ class Hub:
         except Exception as err:  # noqa: BLE001
             self.send("error", "语音未连接 · " + type(err).__name__)
         finally:
+            if self.engine:
+                if self.engine.stock_busy or (io and not io.can_send()):
+                    self.destination = None
+                self.engine.release_audio()
             if io:
                 io.close()
             self.tasks.forget_voice()
@@ -317,11 +337,12 @@ class Hub:
             self.voice = asyncio.create_task(self.microphone(msg))
         elif cmd == "stop":
             self.stop.set()
+            self.destination = None
             if self.engine:
-                self.engine.ended = True
+                self.engine.release_audio()
         elif cmd == "end":
             if self.engine:
-                self.engine.ended = True
+                self.engine.release_audio()
         elif cmd == "quit":
             self.shutting_down = True
         elif cmd in (

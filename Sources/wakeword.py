@@ -72,7 +72,11 @@ def keywords(folder, word):
     entries = []
     for alias in aliases(word):
         sequence = phones(folder, alias)
-        if sequence in reserved or STOCK_WAKE in alias:
+        if sequence in reserved or any(
+            (" " + control + " ").startswith(" " + sequence + " ")
+            or (" " + control + " ") in (" " + sequence + " ")
+            for control in (native, end)
+        ):
             raise ValueError("此称呼与小爱或退出口令冲突，请换一个。")
         if sequence in seen:
             continue
@@ -106,6 +110,11 @@ class Detector:
     def in_call(self, pcm):
         # Also detect exit and the stock assistant at a second time offset.
         return self.push(pcm, kws=2)
+
+    def activity(self, pcm):
+        # While the original speaker holds the floor, do not build up a
+        # partial custom name or send any audio to a voice service.
+        return self.push(pcm, kws=False)
 
     def reset(self):
         self.lib.mb_reset(self.obj)

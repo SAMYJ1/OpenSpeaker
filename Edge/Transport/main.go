@@ -17,6 +17,7 @@ import (
 type detector interface{ next([]byte) (byte, error) }
 
 const statusLifetime = 500 * time.Millisecond
+const stockQuietFrames = 4 * 50 // each admitted frame covers 20 ms
 
 type stampedCapture struct {
 	frame capture
@@ -38,7 +39,7 @@ func (t *terminal) stop() error {
 		link := t.session
 		t.session = nil
 		link.cancel()
-		t.hold = 16
+		t.hold = max(t.hold, 16)
 		if err := t.sink(packet{kind: clearAudio}); err != nil {
 			return err
 		}
@@ -56,6 +57,13 @@ func (t *terminal) handleAt(c capture, received time.Time) error {
 		return errors.New("stale local audio discarded")
 	}
 	if c.state != permitted {
+		// Count only freshly permitted frames towards rearming. A full
+		// stock-assistant indication also wins when no call exists yet.
+		if c.state == permitted&^stockIdle {
+			t.hold = stockQuietFrames
+		} else {
+			t.hold = max(t.hold, 16)
+		}
 		if t.session != nil || t.armed {
 			return t.stop()
 		}
@@ -72,6 +80,9 @@ func (t *terminal) handleAt(c capture, received time.Time) error {
 			return e
 		}
 		if flags&(native|end) != 0 {
+			if flags&native != 0 {
+				t.hold = stockQuietFrames
+			}
 			return t.stop()
 		}
 		if time.Since(received) >= statusLifetime {

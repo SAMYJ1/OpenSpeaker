@@ -16,6 +16,11 @@ static Ring mic, speaker;
 static AudioDeviceID input = 0, output = 0;
 static AudioDeviceIOProcID micIO = NULL, speakerIO = NULL;
 static _Atomic int invalid;
+static _Atomic int blocked;
+static _Atomic int inputActive;
+static _Atomic AudioDeviceID watching;
+static unsigned zeroRun;
+static AudioObjectPropertyAddress muteAddress = {kAudioDevicePropertyMute, I, 0};
 static _Atomic float gain = 0.32f;
 static char label[256];
 static int prop(AudioObjectID id0, UInt32 key, UInt32 scope, void *buf, UInt32 *bytes) {
@@ -25,6 +30,46 @@ static int prop(AudioObjectID id0, UInt32 key, UInt32 scope, void *buf, UInt32 *
 static UInt32 number(AudioObjectID dev, UInt32 key, UInt32 scope) {
     UInt32 n = 4, val = 0;
     return prop(dev, key, scope, &val, &n) ? 0 : val;
+}
+// A mute notification is affirmative evidence. The inverse is not: some
+// speakers do not mirror their front-panel switch to the USB mute property.
+static void tripGate(int reason) {
+    int expected = 0;
+    atomic_compare_exchange_strong(&blocked, &expected, reason);
+}
+int mb_block_reason(void) {
+    return blocked;
+}
+int mb_input_active(void) {
+    return inputActive && !blocked;
+}
+static int readMute(AudioDeviceID id0) {
+    UInt32 mute = 0, bytes = sizeof mute;
+    if (!id0 || prop(id0, kAudioDevicePropertyMute, I, &mute, &bytes) || bytes != sizeof mute)
+        return -1;
+    return mute ? 1 : 0;
+}
+static OSStatus muteChanged(AudioObjectID device, UInt32 count,
+                            const AudioObjectPropertyAddress *fields, void *data) {
+    if (atomic_load(&watching) == device) {
+        int state = readMute(device);
+        if (state && atomic_load(&watching) == device)
+            tripGate(state > 0 ? MB_MUTED : MB_NO_SIGNAL);
+    }
+    return noErr;
+}
+int mb_input_status(void) {
+    AudioDeviceID id0 = atomic_load(&watching);
+    if (id0 && !blocked) {
+        int state = readMute(id0);
+        if (state)
+            tripGate(state > 0 ? MB_MUTED : MB_NO_SIGNAL);
+    }
+    return blocked;
+}
+void mb_discard_input(void) {
+    atomic_store_explicit(&mic.read, atomic_load_explicit(&mic.write, memory_order_acquire),
+                          memory_order_release);
 }
 static NSString *nameOf(AudioObjectID dev, UInt32 key) {
     CFStringRef v = NULL;
@@ -91,6 +136,11 @@ static unsigned available(Ring *r) {
     unsigned start = atomic_load_explicit(&r->read, memory_order_acquire);
     return atomic_load_explicit(&r->write, memory_order_acquire) - start;
 }
+static void silence(AudioBufferList *out) {
+    for (unsigned i = 0; i < out->mNumberBuffers; i++)
+        if (out->mBuffers[i].mData)
+            memset(out->mBuffers[i].mData, 0, out->mBuffers[i].mDataByteSize);
+}
 static OSStatus audioProc(AudioDeviceID d, const AudioTimeStamp *now, const AudioBufferList *in,
                           const AudioTimeStamp *it, AudioBufferList *out, const AudioTimeStamp *ot,
                           void *ref) {
@@ -101,9 +151,9 @@ static OSStatus audioProc(AudioDeviceID d, const AudioTimeStamp *now, const Audi
     if (!l)
         return noErr;
     if (!capture)
-        for (unsigned i = 0; i < l->mNumberBuffers; i++)
-            if (l->mBuffers[i].mData)
-                memset(l->mBuffers[i].mData, 0, l->mBuffers[i].mDataByteSize);
+        silence(out);
+    if (blocked)
+        return noErr;
     if (l->mNumberBuffers == 0)
         return noErr;
     const AudioBuffer *a = &l->mBuffers[0];
@@ -122,21 +172,60 @@ static OSStatus audioProc(AudioDeviceID d, const AudioTimeStamp *now, const Audi
         frames = MIN(a->mDataByteSize, l->mBuffers[1].mDataByteSize) / 4;
     } else {
         invalid = 1;
+        tripGate(MB_NO_SIGNAL);
         return noErr;
     }
     Ring *r = ref;
     if (capture) {
+        // Cold USB startup can deliver several hundred milliseconds of
+        // zero padding. Discard that prefix. No recording, wake, transport
+        // or playback is allowed until the first valid sample arrives.
+        if (!inputActive) {
+            unsigned skip = 0;
+            while (skip < frames && left[skip * stride] == 0 && right[skip * stride] == 0) {
+                if (++zeroRun >= 72000) {
+                    tripGate(MB_DIGITAL_ZERO);
+                    return noErr;
+                }
+                skip++;
+            }
+            if (skip == frames)
+                return noErr;
+            left += skip * stride;
+            right += skip * stride;
+            frames -= skip;
+            if (!isfinite(left[0]) || !isfinite(right[0])) {
+                tripGate(MB_NO_SIGNAL);
+                return noErr;
+            }
+            inputActive = 1;
+            zeroRun = 0;
+        }
         unsigned w = r->write;
         if (available(r) + frames > BUFFER) {
             invalid = 2;
+            tripGate(MB_NO_SIGNAL);
             return noErr;
         }
         for (unsigned i = 0; i < frames; i++) {
             float s = left[i * stride];
+            float other = right[i * stride];
+            if (!isfinite(s) || !isfinite(other)) {
+                tripGate(MB_NO_SIGNAL);
+                return noErr;
+            }
+            // Exact digital silence across both USB channels is a fallback
+            // stop signal, never positive proof the physical switch is on.
+            zeroRun = (s == 0 && other == 0) ? zeroRun + 1 : 0;
+            if (zeroRun >= 12000) {
+                tripGate(MB_DIGITAL_ZERO);
+                return noErr;
+            }
             r->audio[(w + i) % BUFFER] =
                 (int16_t)lrintf(fmaxf(-1, fminf(1, isfinite(s) ? s : 0)) * 32767.f);
         }
-        atomic_store_explicit(&r->write, w + frames, memory_order_release);
+        if (!blocked)
+            atomic_store_explicit(&r->write, w + frames, memory_order_release);
     } else {
         unsigned pos = r->read, stop = r->write, cnt = MIN(stop - pos, frames);
         float scale = gain / 32768.f;
@@ -146,6 +235,8 @@ static OSStatus audioProc(AudioDeviceID d, const AudioTimeStamp *now, const Audi
             right[i * stride] = x;
         }
         atomic_compare_exchange_strong(&r->read, &pos, pos + cnt);
+        if (blocked)
+            silence(out);
     }
     return noErr;
 }
@@ -160,6 +251,9 @@ int mb_ready(void) {
     return findDevice(&l, &r) == 0 && l == input && r == output;
 }
 void mb_close(void) {
+    AudioDeviceID old = atomic_exchange(&watching, 0);
+    if (old)
+        AudioObjectRemovePropertyListener(old, &muteAddress, muteChanged, NULL);
     if (micIO) {
         AudioDeviceStop(input, micIO);
         AudioDeviceDestroyIOProcID(input, micIO);
@@ -173,6 +267,9 @@ void mb_close(void) {
     input = output = 0;
     memset(&mic, 0, sizeof mic);
     memset(&speaker, 0, sizeof speaker);
+    zeroRun = 0;
+    inputActive = 0;
+    blocked = 0;
 }
 int mb_open(void) {
     mb_close();
@@ -180,6 +277,20 @@ int mb_open(void) {
     if (status != 0)
         return status;
     invalid = 0;
+    int state = readMute(input);
+    if (state)
+        return state > 0 ? -4 : -5;
+    watching = input;
+    if (AudioObjectAddPropertyListener(input, &muteAddress, muteChanged, NULL) != noErr) {
+        watching = 0;
+        mb_close();
+        return -5;
+    }
+    int reason = mb_input_status();
+    if (reason) {
+        mb_close();
+        return reason == MB_MUTED ? -4 : -5;
+    }
     if (AudioDeviceCreateIOProcID(input, audioProc, &mic, &micIO) != 0 ||
         AudioDeviceStart(input, micIO) != 0) {
         mb_close();
@@ -189,7 +300,12 @@ int mb_open(void) {
 }
 int mb_read(int16_t *dest, int n) {
     // Speech input, 48 kHz to 16 kHz. FIR stopband minimizes audible aliases.
-    if (!micIO || invalid || n < 1 || n > 3200)
+    if (blocked) {
+        if (dest && n > 0 && n <= 3200)
+            memset(dest, 0, n * sizeof(*dest));
+        return -2;
+    }
+    if (!dest || !micIO || invalid || n < 1 || n > 3200)
         return -1;
     if (available(&mic) < 3 * n + 14)
         return 0;
@@ -204,10 +320,18 @@ int mb_read(int16_t *dest, int n) {
         dest[i] = (int16_t)lrintf(fminf(32767, fmaxf(-32768, sum)));
     }
     atomic_store_explicit(&mic.read, pos + 3 * n, memory_order_release);
+    if (blocked) {
+        memset(dest, 0, n * sizeof(*dest));
+        return -2;
+    }
     return n;
 }
-int mb_pending(void) { return MIN(available(&speaker), BUFFER); }
-void mb_gain(float val) { gain = fmaxf(0, fminf(val, 0.75f)); }
+int mb_pending(void) {
+    return MIN(available(&speaker), BUFFER);
+}
+void mb_gain(float val) {
+    gain = fmaxf(0, fminf(val, 0.75f));
+}
 void mb_flush(void) {
     if (speakerIO) {
         AudioDeviceStop(output, speakerIO);
@@ -228,11 +352,13 @@ static int enqueuePlayback(const int16_t *src, int n) {
     return n;
 }
 int mb_write(const int16_t *src, int n) {
-    if (!micIO)
+    if (!micIO || !mb_input_active())
         return -1;
     int status = enqueuePlayback(src, n);
     if (status < 0)
         return status;
+    if (blocked)
+        return -1;
     if (!speakerIO) {
         if (!mb_ready() ||
             AudioDeviceCreateIOProcID(output, audioProc, &speaker, &speakerIO) != 0 ||

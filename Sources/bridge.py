@@ -8,6 +8,7 @@ from collections import deque
 from live_tasks import NativeVoice
 from overlap import Overlap
 from session import BridgeError
+from stock import StockWake
 from terminal import Terminal, beep_pcm
 from wakeword import END, NATIVE, VOICE, WAKE
 
@@ -57,8 +58,11 @@ class Engine:
         duplex=None,
         overlap_recognizer=None,
         turn_model=None,
+        stock_recognizer=None,
     ):
         self.io = terminal
+        self.can_send = getattr(terminal, "can_send", None)
+        self.discard_input = getattr(terminal, "discard_input", None)
         self.det = detector
         self.detect_in_call = getattr(detector, "in_call", detector.push)
         self.codex = client
@@ -91,6 +95,16 @@ class Engine:
         self.native_input = False
         self.native_confirmed_response = False
         self.native_overlap = False
+        self.stock_busy = False
+        self.stock_until = 0.0
+        self.activity = getattr(detector, "activity", detector.push)
+        self.stock_guard = StockWake(stock_recognizer) if stock_recognizer else None
+
+    def in_session(self, pcm):
+        flags = self.detect_in_call(pcm)
+        if self.live and self.stock_guard and not flags & (NATIVE | END):
+            self.stock_guard.push(pcm, bool(flags & VOICE))
+        return flags
 
     @property
     def native(self):
@@ -107,13 +121,17 @@ class Engine:
     def signal(self, name, value):
         if not self.live or self.ended:
             return
+        if self.can_send and not self.can_send():
+            self.release_audio()
+            return
         if name == "failed":
             self.fault = BridgeError(value)
             return
-        if name == "nativeEnd" and self.native:
-            self.ended = True
-            self.live.mic.paused = True
-            self.live.mic.clear()
+        if name == "stockWake":
+            self.release_audio(stock=True)
+            return
+        if name == "nativeEnd":
+            self.release_audio()
             return
         if name in ("taskInfo", "taskError", "taskWorking", "handoff"):
             self.emit(name, value)
@@ -159,6 +177,9 @@ class Engine:
 
     def remote(self, pcm):
         if not self.live or self.ended or not self.live.active:
+            return
+        if self.can_send and not self.can_send():
+            self.release_audio()
             return
         now = self.now()
         if not pcm:
@@ -212,7 +233,20 @@ class Engine:
         self.prev_voice = False
         self.out_speech = False
         self.last_wait = None
-        self.live = self.make_live(self.codex, self.signal, self.remote)
+        # Bind callbacks to this wake only. A late receipt from a released
+        # session cannot start playback or a handoff in a subsequent one.
+        generation = self.num_wakes
+
+        def current(callback):
+            def deliver(*args):
+                if self.num_wakes == generation:
+                    callback(*args)
+
+            return deliver
+
+        self.live = self.make_live(self.codex, current(self.signal), current(self.remote))
+        if self.can_send and hasattr(self.live.mic, "gate"):
+            self.live.mic.gate = self.can_send
         self.state_change("connecting")
         self.connecting = asyncio.create_task(self.connect(self.live))
 
@@ -224,14 +258,43 @@ class Engine:
         self.overlap = None
         self.after_reply = None
 
+    def release_audio(self, *, stock=False):
+        # Silence output and discard queued audio before awaiting network or
+        # task cleanup. A late response must not start the speaker again.
+        self.ended = bool(self.live)
+        self.cue_after = 0
+        self.buffer.clear()
+        self.drop_overlap()
+        if self.stock_guard:
+            self.stock_guard.reset()
+        if self.live:
+            if self.native:
+                self.live.mic.paused = True
+                self.live.channel_tasks.suspend()
+            elif hasattr(self.live, "suspend"):
+                self.live.suspend()
+            self.live.mic.clear()
+        self.io.flush()
+        if self.discard_input:
+            self.discard_input()
+        self.playing = self.out_speech = self.prev_voice = False
+        if stock:
+            self.stock_busy = True
+            self.stock_until = self.now() + 4.0
+            self.det.reset()
+            self.emit("stock", True)
+
     def during_reply(self, pcm, now):
         # Keep playback and the echo reference alive until a full utterance
         # warrants an interruption. Nothing here is sent to a model or a task.
         clean = self.duplex.process(pcm) if self.out_speech else self.duplex.residual(pcm)
-        flags = self.det.push(clean)
+        flags = self.in_session(clean)
+        if flags & NATIVE:
+            self.release_audio(stock=True)
+            return
         if self.overlap:
-            if flags & (END | NATIVE) and self.duplex.echo < 0.56:
-                self.ended = True
+            if flags & END and self.duplex.echo < 0.56:
+                self.release_audio()
                 return
             voiced = bool(flags & VOICE)
             self.overlap.push(clean, self.duplex.near_speech(voiced) if self.out_speech else voiced)
@@ -239,8 +302,8 @@ class Engine:
         prior = self.duplex.consider(clean, flags & VOICE, flags & (END | NATIVE | WAKE))
         if not prior:
             return
-        if flags & (END | NATIVE):
-            self.ended = True
+        if flags & END:
+            self.release_audio()
             return
         rec = self.overlap_recognizer or getattr(self.live, "recognizer", None)
         if rec and self.turn_model:
@@ -336,9 +399,9 @@ class Engine:
         # Only echo removal and explicit local stop / native wake precede the peer.
         if self.duplex:
             pcm = self.duplex.process(pcm) if self.out_speech else self.duplex.residual(pcm)
-        flags = self.detect_in_call(pcm)
+        flags = self.in_session(pcm)
         if flags & (END | NATIVE):
-            self.signal("nativeEnd", True)
+            self.release_audio(stock=bool(flags & NATIVE))
             return
         voice = bool(flags & VOICE)
         self.live.channel_tasks.input(voice, self.out_speech)
@@ -367,35 +430,54 @@ class Engine:
         now = self.now()
         if self.ended:
             return
+        if self.can_send and not self.can_send():
+            self.release_audio()
+            return
+        if self.stock_busy:
+            # USB does not provide a reliable stock-assistant busy signal.
+            # Require a quiet interval, then a *new* wake from a clean stream.
+            if self.activity(pcm) & VOICE:
+                self.stock_until = max(self.stock_until, now + 1.25)
+            if now < self.stock_until:
+                return
+            self.stock_busy = False
+            self.det.reset()
+            self.emit("stock", False)
+            return
         if self.native:
             if not self.out_speech and self.playing and now < self.ignore_until:
-                self.live.mic.push(bytes(640))
+                if self.detect_in_call(pcm) & NATIVE:
+                    self.release_audio(stock=True)
+                else:
+                    self.live.mic.push(bytes(640))
             else:
                 self.native_frame(pcm, now)
             return
         if self.out_speech or self.overlap:
             if self.duplex and self.live and self.live.active:
                 self.during_reply(pcm, now)
+            elif self.live:
+                flags = self.in_session(pcm)
+                if flags & (END | NATIVE):
+                    self.release_audio(stock=bool(flags & NATIVE))
             return
         if now < self.ignore_until:
+            if self.detect_in_call(pcm) & NATIVE:
+                self.release_audio(stock=True)
             return
         if self.duplex and self.duplex.tail:
             pcm = self.duplex.residual(pcm)
 
-        flags = self.det.push(pcm)
+        flags = self.in_session(pcm)
         if flags & NATIVE:
-            if self.live:
-                self.ended = True
-            else:
-                self.ignore_until = now + 2.0
-                self.det.reset()
+            self.release_audio(stock=True)
             return
         if not self.live:
             if flags & WAKE:
                 self.wake(now)
             return
         if flags & END:
-            self.ended = True
+            self.release_audio()
             return
         if getattr(self.live, "busy", False):
             return
@@ -418,16 +500,11 @@ class Engine:
         self.live.mic.push(pcm)
 
     async def reset(self):
+        self.release_audio()
         self.ended = True
         if self.native:
             self.emit("overlap", "")
             self.emit("taskWorking", False)
-        self.drop_overlap()
-        self.cue_after = 0
-        self.buffer.clear()
-        self.prev_voice = False
-        self.out_speech = False
-        self.io.flush()
         if self.duplex:
             self.duplex.reset()
         self.playing = False
@@ -440,6 +517,10 @@ class Engine:
         self.live = None
         if l:
             await l.close()
+        if self.stock_busy:
+            self.stock_until = max(self.stock_until, self.now() + 1.25)
+        if self.discard_input:
+            self.discard_input()
         self.ignore_until = self.now() + 0.28
         self.ended = False
         self.utterance = 0
@@ -501,6 +582,8 @@ class Engine:
             self.playing = False
         if not self.live:
             return
+        if not self.ended and self.stock_guard and self.stock_guard.hit():
+            self.release_audio(stock=True)
         if self.ended or now - self.window.woke >= 180:
             await self.reset()
             return

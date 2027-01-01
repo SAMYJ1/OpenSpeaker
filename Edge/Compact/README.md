@@ -9,7 +9,7 @@
 - **通话**　终端停用唤醒推理，收发音频。Mac 做回声消除、原生唤醒与结束口令检测、对话、插话、任务管理和语音合成。真实硬件上的禁麦、小爱接管和试验槽位确认仍须在终端本地生效。缺少这些信号时不能启用实际收音。
 - **结束**　原生助手忙碌、禁麦、状态失效、主机关闭或链路断开时，终端关掉连接并通知本地适配器清空播放。失效后必须重新唤醒。详见[音频帧和配对接口](../README.md)。
 
-这是一套在合成语音与模拟机上验证的用户态程序。尚未实现经过实机验证的 OH2P 麦克风、播放和硬件状态适配器。要保持原生功能，还需验证共享音频通道、实体禁麦、系统负载和启动兼容性。请勿把终端包交给设备升级工具。
+这是一套在合成语音与模拟机上验证的用户态程序。[共享音频库](../Shared/README.md)已完成虚拟声卡验证。真实硬件的状态来源和音频路由尚待单独确认。要保持原生功能，还需验证共享音频通道、实体禁麦、系统负载和启动兼容性。请勿把终端包交给设备升级工具。
 
 ## 构建
 
@@ -69,3 +69,5 @@ export PYTHONPATH="$PWD/Sources:$PWD/Tests:$B/compilerPackages:$B/offlinePackage
 - [compile_net.py](compile_net.py) 在 Mac 上固定单通道输入尺寸、处理常量、合并重复的激活运算并分配可重用的工作区。[neural.c](neural.c) 实现这套模型用到的算子，包括 ARM NEON 整数乘加。定点卷积、查表和不同平台的浮点舍入会造成数值差异。
 - [wake_profile.py](wake_profile.py) 预计算词表需要的双单元解码上下文。[frontend.c](frontend.c) 和 [spot_lite.c](spot_lite.c) 处理流式特征和关键词匹配。端上没有 Python、ONNX Runtime、通用推理库、完整发音词典、语音转写或语音合成模型。
 - 复用[项目模型清单](../../Resources/dependencies.json)中的 [k2-fsa 中英文关键词模型](https://k2-fsa.github.io/sherpa/onnx/kws/index.html)。模型转换仅适配该版本。仓库只提供源代码和构建方法。预训练权重和派生文件的使用与再分发条件请另行查验，参考[上游讨论](https://github.com/k2-fsa/sherpa-onnx/issues/3802)。
+
+在体积核验命令中追加 `--shared /path/to/libopenspeaker-alsa.so` 可以把共享音频库一起计入。程序要求提供正常的 ARM 硬浮点动态库，只检查新增库的文件格式及体积，不加载或运行它。

@@ -20,6 +20,7 @@ final class Studio: ObservableObject {
   @Published var seconds = 0
   @Published var history: [Utterance] = []
   @Published var busy = false
+  @Published var stockBusy = false
   @Published var stopping = false
   @Published var cards: [CodexTask] = []
   @Published var proposal: Proposal?
@@ -42,13 +43,15 @@ final class Studio: ObservableObject {
   private var child: Process?
   private var reader: FileHandle?
   private var writer: FileHandle?
-  var listening: Bool { ["listening", "waiting", "connecting", "speaking"].contains(phase) }
+  var listening: Bool { !stockBusy && ["listening", "waiting", "connecting", "speaking"].contains(phase) }
   var label: String {
     if stopping { return "正在停止" }
+    if busy && stockBusy { return "小爱优先，已停播" }
     switch phase {
     case "permission": return "请允许使用麦克风"
     case "preparing": return "加载本地模型"
     case "checking": return "核验 ChatGPT 订阅"
+    case "warming": return "等待 USB 音频就绪"
     case "standby": return "等待唤醒"
     case "connecting": return "已唤醒，连接 Codex"
     case "listening": return "请说话"
@@ -74,6 +77,7 @@ final class Studio: ObservableObject {
       return
     }
     message = ""
+    stockBusy = false
     interruptions = 0
     overlap = ""
     speakerLabel = ""
@@ -204,6 +208,9 @@ final class Studio: ObservableObject {
       else { continue }
       let text = o["value"] as? String ?? ""
       switch k {
+      case "stock":
+        stockBusy = o["value"] as? Bool ?? false
+        if stockBusy { seconds = 0; speakerLabel = "" }
       case "speaker": speakerLabel = text
       case "agentStatus": agentStatus = text
       case "externalResult": externalResult = text
@@ -279,6 +286,7 @@ final class Studio: ObservableObject {
     micDown()
   }
   private func micDown() {
+    stockBusy = false
     phase = "off"
     working = false
     busy = false
@@ -410,6 +418,9 @@ struct MainView: View {
     }
   }
   var guide: String {
+    if model.stockBusy {
+      return "只在本地检测声音活动。等显示「等待唤醒」后，再喊自定义称呼。"
+    }
     switch model.phase {
     case "standby": return "本地识别中 · 说「" + firstName + "」或其他已设称呼"
     case "connecting": return "开口内容会在连接后发送。也可以等提示音再说。"
@@ -429,6 +440,7 @@ struct MainView: View {
       if model.overlap == "queued" { return "已记下追问，这段说完后回答" }
       return duplex ? "允许自然插话 · 简短回应不会自动打断" : "请在回答播完后继续"
     case "off" where model.settings: return "保存或取消右侧设置后，可以开始监听"
+    case "warming": return "正在丢弃刚开机的空白采样，暂不接收语音。"
     case "checking", "preparing", "permission": return "仅使用已配对的 USB 输入和输出"
     default:
       if voice == "codex" {
@@ -495,6 +507,9 @@ struct MainView: View {
           }.disabled(model.settings || model.stopping || (!model.busy && model.inputName.isEmpty))
             .controlSize(.large).buttonStyle(.borderedProminent).tint(model.busy ? .red : accent)
         }.padding(.top, 5)
+        Label("小爱优先 · 需要确保停听时，请在这里关闭麦克风", systemImage: "mic.slash")
+          .font(.caption).foregroundStyle(.secondary)
+          .help("实体禁麦灯和 USB 静音标志可能不同步。检测到静音或两路持续全零后，本应用停止监听，必须手动重新开启。")
       }.frame(maxWidth: .infinity).padding(.vertical, 10)
         .background(statusColor.opacity(0.075), in: RoundedRectangle(cornerRadius: 18))
       if !model.message.isEmpty {
@@ -551,7 +566,7 @@ struct MainView: View {
         Spacer()
         if voice == "codex" {
           Label("原生全双工", systemImage: "waveform").foregroundStyle(accent)
-            .help("通话中双向传送音频，本地只消除回声和识别结束口令，打断由 GPT-Live 自主判断。")
+            .help("普通插话由 GPT-Live 判断。本机消除回声、检查禁麦，并识别结束口令与小爱唤醒。")
         } else {
           Toggle("智能插话", isOn: $duplex).help("由本机语义模型实时判断。明确要求让出话头会先停播，简短回应会继续播放，追问也可以稍后回答。")
         }

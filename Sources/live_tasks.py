@@ -200,10 +200,13 @@ class TaskChannel:
             return
         # GPT-Live sometimes inserts spaces between adjacent Han characters.
         text = re.sub(r"(?<=[一-鿿])\s+(?=[一-鿿])", "", text.strip())
+        if origin and canonical(text).startswith(STOCK_WAKE):
+            self.signal("stockWake", True)
+            return
         self.signal("user", text[:450])
         # Exact, explicit session exit is distinct from conversational
         # interruption. Back up the local detector without acting on fragments.
-        if origin and canonical(text) in {DEFAULT_STOP, STOCK_WAKE}:
+        if origin and canonical(text) == DEFAULT_STOP:
             self.signal("nativeEnd", True)
             return
         if not origin or (not self.enabled and not self.handoff):
@@ -315,16 +318,25 @@ class TaskChannel:
             self.awaiting_audio = False
             self.signal("taskError", "播报未送达，回执见面板。操作不会重复提交。")
 
-    async def close(self):
+    def suspend(self):
+        """Revoke this voice window synchronously before the first await."""
+        if self.closed:
+            return
         self.closed = True
         self.active.clear()
         self.origin = None
         if self.nudge:
             self.nudge.cancel()
-            await asyncio.gather(self.nudge, return_exceptions=True)
         while not self.queue.empty():
             self.queue.get_nowait()
             self.queue.task_done()
+        if self.enabled:
+            self.service.forget_voice()
+
+    async def close(self):
+        self.suspend()
+        if self.nudge:
+            await asyncio.gather(self.nudge, return_exceptions=True)
         if self.worker:
             # Let an already submitted request finish. Never replay it.
             await asyncio.gather(self.worker, return_exceptions=True)
@@ -360,6 +372,8 @@ class NativeVoice(Live):
         await self.append_text("user", message)
 
     def transport_event(self, data):
+        if self.channel_tasks.closed or (self.mic.gate and not self.mic.gate()):
+            return
         self.channel_tasks.packet(data)
         if not self.channel_tasks.enabled or not isinstance(data, dict) or self.done:
             return

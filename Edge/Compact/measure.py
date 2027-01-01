@@ -25,6 +25,7 @@ LIMIT = 40 * 1024 * 1024
 BUDGET = 16 * 1024
 MARK = b"#\n# START OF DATA - DO NOT MODIFY\n#\n"
 NEW_PATHS = ("bin/edge", "bin/spot-lite", "kws/profile.bin")
+SHARED_LIBRARY = "lib/libopenspeaker-alsa.so"
 
 
 def sha(data):
@@ -100,6 +101,8 @@ def append_payload(source, working, package, stamp):
         "opt/openspeaker/pair",
     ):
         lines.append(f"{name} D {stamp} 755 0 0\n")
+    if SHARED_LIBRARY in package:
+        lines.append(f"opt/openspeaker/lib D {stamp} 755 0 0\n")
     for name, blob in sorted(package.items()):
         mode = "755" if name.startswith("bin/") else "600" if name.startswith("pair/") else "644"
         lines.append(
@@ -166,7 +169,7 @@ def repack(temp, label, pseudo, expected, stock, stamp):
     }
 
 
-def measure(base, bundle, expected_hash):
+def measure(base, bundle, expected_hash, shared=None):
     require(
         base.is_file() and not base.is_symlink() and base.stat().st_size <= LIMIT,
         "provide a verified regular file, never a device",
@@ -184,6 +187,19 @@ def measure(base, bundle, expected_hash):
         if f.startswith("bin/"):
             static_arm(p)
         package[f] = p.read_bytes()
+    if shared is not None:
+        require(shared.is_file() and not shared.is_symlink() and shared.stat().st_size <= LIMIT)
+        data = shared.read_bytes()
+        require(
+            len(data) >= 52
+            and data[:6] == b"\x7fELF\x01\x01"
+            and struct.unpack_from("<HH", data, 16) == (3, 40)
+            and struct.unpack_from("<I", data, 36)[0] & 0x400
+            and b"os_shared_capture\x00" in data
+            and b"os_shared_output\x00" in data,
+            "expected ARM hard-float audio backend",
+        )
+        package[SHARED_LIBRARY] = data
     package["pair/space-reserve"] = random.Random(723410).randbytes(BUDGET)
     with tempfile.TemporaryDirectory(prefix="openspeaker-size-") as t:
         folder = Path(t).resolve()
@@ -216,8 +232,9 @@ if __name__ == "__main__":
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument("--shared", type=Path, help="include the optional ARM shared audio adapter")
     options = parser.parse_args()
-    details = measure(options.base, options.bundle, options.sha256)
+    details = measure(options.base, options.bundle, options.sha256, options.shared)
     print(json.dumps(details, indent=2))
     if not details["fits"]:
         raise SystemExit(2)

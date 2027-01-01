@@ -1,4 +1,4 @@
-"""MeloTTS branch only. Local turn recognition and ephemeral text Q&A."""
+"""Local recognition shared with the stock-name guard, plus the MeloTTS branch."""
 
 import asyncio
 import ctypes as C
@@ -7,10 +7,12 @@ import threading
 import time
 from collections import deque
 
+from handoff import canonical
 from narration import voice_safe
 from session import BridgeError
 from task_intent import READS, intent, listed_reference, task_followup
 from text_chat import TextChat
+from wakeword import DEFAULT_STOP, STOCK_WAKE
 
 
 class Recognizer:
@@ -182,6 +184,12 @@ class RoutedVoice:
                 text = await asyncio.to_thread(self.recognizer.decode, pcm)
             if self.done:
                 return
+            if canonical(text).startswith(STOCK_WAKE):
+                self.signal("stockWake", True)
+                return
+            if canonical(text) == DEFAULT_STOP:
+                self.signal("nativeEnd", True)
+                return
             if self.handoff and self.handoff(text):
                 return
             self.tasks.expire()
@@ -235,10 +243,14 @@ class RoutedVoice:
         except Exception as err:  # noqa: BLE001 - the UI must not receive raw provider errors
             self.signal("failed", "语音处理失败 · " + type(err).__name__)
 
-    async def close(self):
+    def suspend(self):
         self.done = True
         self.active = False
         self.mic.clear()
+        self.tasks.forget_voice()
+
+    async def close(self):
+        self.suspend()
         if self.dispatch and not self.dispatch.done():
             self.dispatch.cancel()
             await asyncio.gather(self.dispatch, return_exceptions=True)

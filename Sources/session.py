@@ -126,6 +126,7 @@ class VoiceTrack(AudioStreamTrack):
         self.clock = None
         self.seq = 0
         self.paused = True
+        self.gate = None
         self.frames_sent = 0
         self.quiet_tail = 0
 
@@ -153,6 +154,9 @@ class VoiceTrack(AudioStreamTrack):
             self.clock = loop.time()
         await asyncio.sleep(max(0, self.clock - loop.time()))
         self.clock = max(self.clock + 0.02, loop.time() - 0.02)
+        if self.gate and not self.gate():
+            self.paused = True
+            self.clear()
         if self.paused or self.queue.empty():
             pcm = bytes(640)
         else:
@@ -211,7 +215,7 @@ class Codex:
                 "clientInfo": {
                     "name": "openspeaker",
                     "title": "OpenSpeaker",
-                    "version": "0.4.0",
+                    "version": "0.4.1",
                 },
                 "capabilities": {"experimentalApi": True},
             },

@@ -210,12 +210,20 @@ class Privacy(unittest.IsolatedAsyncioTestCase):
 
     async def test_stop_and_native(self):
         for key in [NATIVE, END]:
-            self.clock += 0.4  # allow the acoustic guard after the previous session
+            self.clock += 0.4
+            if self.e.stock_busy:
+                self.e.det.flags = WAKE
+                self.e.frame(b"w" * 640)
+                self.assertIsNone(self.e.live)
+                self.clock += 4.0
+                self.e.frame(bytes(640))
+                self.assertFalse(self.e.stock_busy)
             await self.trigger()
             self.e.det.flags = key
             self.e.frame(b"q" * 640)
             await self.e.tick()
             self.assertFalse(self.e.live)
+            self.assertEqual(self.e.stock_busy, key == NATIVE)
 
     async def test_single(self):
         self.e.window = Window("each", 30)

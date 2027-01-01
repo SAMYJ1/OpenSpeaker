@@ -85,3 +85,40 @@ func TestStaleWakeCannotDialOrForward(t *testing.T) {
 		t.Fatal("stale input reached model")
 	}
 }
+
+func TestStockEvenAtIdleRequiresFreshWake(t *testing.T) {
+	for _, hardware := range []bool{true, false} {
+		calls := 0
+		d := &fakeDetector{wake | native}
+		term := terminal{kws: d, dial: func() *link {
+			calls++
+			ctx, cancel := context.WithCancel(context.Background())
+			return &link{ctx: ctx, cancel: cancel}
+		}, sink: func(packet) error { return nil }}
+		c := capture{permitted, make([]byte, frameBytes)}
+		first := c
+		if hardware {
+			first.state = permitted &^ stockIdle
+		}
+		if err := term.handle(first); err != nil || calls != 0 {
+			t.Fatal("stock preemption", err)
+		}
+		for i := 0; i < stockQuietFrames; i++ {
+			d.flags = wake
+			if err := term.handle(c); err != nil || calls != 0 {
+				t.Fatal("early custom wake", i, err)
+			}
+		}
+		d.flags = 0
+		if err := term.handle(c); err != nil || calls != 0 {
+			t.Fatal("remembered a blocked wake")
+		}
+		d.flags = wake
+		if err := term.handle(c); err != nil || calls != 1 {
+			t.Fatal("fresh wake failed", err)
+		}
+		if err := term.stop(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

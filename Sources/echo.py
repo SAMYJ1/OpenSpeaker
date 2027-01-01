@@ -179,7 +179,12 @@ class Duplex:
         # suppressor over an isolated mic can erase the first word of a question.
         if rms(far) > 150 and self.original < 80:
             self.quiet += 1
-        if self.echo_hits >= 2:
+        # An already echo-cancelled USB mic can share a vowel with the far
+        # end for two blocks. Re-enabling the suppressor on that alone
+        # erases the next syllable. Demand a fitted path, high correlation
+        # or several consistent observations before leaving isolation.
+        strong_path = self.shadow is not None or self.echo > 0.92
+        if self.echo_hits >= (2 if not self.isolated or strong_path else 5):
             self.isolated = False
             self.quiet = 0
         elif self.count >= 24 and self.quiet >= 12 and not self.shadow:

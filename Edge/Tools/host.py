@@ -11,16 +11,26 @@ from bridge import Engine
 from echo import Duplex
 from live_tasks import NativeVoice
 from paired import Receiver
+from router import Recognizer
 from session import Codex
 from tasks import Tasks
 from wakeword import DEFAULT_NAME, Detector
 
 
-async def converse(io, client, service, detector, controls, emit):
+async def converse(io, client, service, detector, controls, emit, stock_recognizer=None):
     def make(c, s, a):
         return NativeVoice(c, s, a, service, controls=controls)
 
-    e = Engine(io, detector, client, emit, cue=False, live_class=make, duplex=Duplex())
+    e = Engine(
+        io,
+        detector,
+        client,
+        emit,
+        cue=False,
+        live_class=make,
+        duplex=Duplex(),
+        stock_recognizer=stock_recognizer,
+    )
     try:
         e.start()
         e.wake(e.now())  # the paired terminal has already detected its local wake word
@@ -42,12 +52,12 @@ async def run(args):
                 print("voice", v, flush=True)
 
         svc = Tasks(Path.home() / "Library/Application Support/OpenSpeaker/Tasks", emit)
-        det = Detector(
-            C.CDLL(str(args.assets / "lib/libSpeakerHub.dylib")), args.assets / "kws", DEFAULT_NAME
-        )
+        lib = C.CDLL(str(args.assets / "lib/libSpeakerHub.dylib"))
+        det = Detector(lib, args.assets / "kws", DEFAULT_NAME)
+        rec = Recognizer(lib, args.assets / "asr")
 
         async def use(io):
-            await converse(io, client, svc, det, args.tasks, emit)
+            await converse(io, client, svc, det, args.tasks, emit, rec)
 
         receiver = Receiver(args.keys, use, lambda s: print("link", s, flush=True))
         try:
@@ -63,6 +73,7 @@ async def run(args):
             await svc.close()
             await client.close()
             det.close()
+            rec.close()
 
 
 if __name__ == "__main__":

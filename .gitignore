@@ -43,3 +43,7 @@ local-settings*
 Edge/runtime/
 Edge/pairing/
 Edge/Transport/Transport
+
+# Linux loopback lab outputs
+/Edge/Shared/build/
+*.so
