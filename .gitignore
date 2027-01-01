@@ -43,6 +43,10 @@ local-settings*
 Edge/runtime/
 Edge/pairing/
 Edge/Transport/Transport
+/Edge/OH2P/OH2P
+/Edge/OH2P/permit.json
+/Edge/OH2P/*.jsonl
+**/bin/audio-trial
 
 # Linux loopback lab outputs
 /Edge/Shared/build/

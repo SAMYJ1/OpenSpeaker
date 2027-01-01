@@ -1,6 +1,6 @@
 # OH2P 1.62.2 音频状态检查
 
-这个独立工具解决两个问题。Mac 可以用已校验的原厂备份复核已知音频配置。若将来具备授权的 OH2P 本机执行环境，ARM 版可以做一次受限的状态查询。工具没有安装流程、录音、按键监听、局域网监听或写入设备配置的功能。它不随 [轻量终端](../Compact/README.md) 打包，也不会启动 [共享音频库](../Shared/README.md)。
+默认工具在 Mac 上核对已有备份，在获授权的 ARM Linux 环境中读取单次状态。另有[限时诊断构建](#限时状态诊断)，可在隔离实验中向配对的 Mac 发送状态变化。两种构建均不打开音频通道，不改设备配置，也不包含安装流程。
 
 **快照始终返回 `capture_allowed=false`。** 能看到禁麦可以用来停听，没有看到禁麦不代表可以开麦。能观察到小爱活动可以用来让路，没看到这些活动不能判定原生会话已结束。
 
@@ -46,8 +46,46 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -buildvcs=false -
 - 对 `info` 中嵌套的 JSON 再解码，拒绝缺失、非法类型、重复字段和越界值。不同来源冲突时优先停听，`unknown` 表示信息不足。已知灯效 7 提示禁麦，1、2、3、9、11、41 提示语音活动或转换。保存的灯效与当前灯效都可能有延迟，不能独立作为开麦依据。
 - 快照是多次串行采样，`read_window_ms` 是查询跨度。它不具备原子性或固定实时延迟，禁止把它作为共享音频库的正向授权。后续可用按键边沿、目录变动、服务重启或采集异常来撤销授权。要恢复还需新鲜、独立、经实测的状态和一次新的明确启用。
 
+## 限时状态诊断
+
+普通构建只保留上述快照入口。带 `oh2p_trial` 标签的独立程序仅支持限时状态观察。用同一标签构建 [Transport](../Transport) 时，`--status-once` 进入同一段诊断代码，其他正常音频命令行入口沿用已有协议。合并构建让两个模式共用 TLS 等依赖。一次进程只运行一种模式。默认构建不受影响。
+
+### 运行边界
+
+1. [实验服务声明](trial_service)只声明一次固定的状态检查。不启动唤醒程序或音频库，不常驻重试。样本包没有配对身份和授权文件。无授权时入口直接返回，手动调用诊断程序也不会查询或联网。仓库不提供向音箱安装此服务的工具。
+2. 运行时必须同时确认 ARM、OH2P 1.62.2、发行配置、13 项文件指纹、明确的第 0 组系统名称、有效的本地短期授权和配对双方身份。只接受明确可识别的系统名。真实内核的启动参数仍待验证，未知设备号、不确定槽位和相互矛盾的提示均会让诊断退出。身份验证用 [TLS 1.3](https://pkg.go.dev/crypto/tls)，双方核对配对证书，协议为 `openspeaker-status/1`。存续时间依赖双方时钟。
+3. 音箱端只向指定私网 IPv4 发起一次连接，等候一个固定的就绪字节。没有远程命令、文件传输、录音或远程开麦功能。接收端在设备断开、超时、字段异常或缺少结束记录时拒绝完整报告。每个接收进程最多接受一次已配对会话。授权最久 15 分钟，不提供跨重启的单次使用保证。
+4. 观察窗口最多 90 秒。麦克风、灯效约每 500 毫秒查询一次，媒体及软音量约每两秒一次。查询不重叠。同时用 [inotify](https://man7.org/linux/man-pages/man7/inotify.7.html) 观察禁麦标记和原生唤醒文件的写入等变化，不发送文件名和内容。连续观察跳过播放器上下文，播报和闹钟字段保留为未知。没有读取原始按键事件。
+5. [Mac 接收端](receive_trial.py)需要 Python 3.11 或更新版本。默认绑定回环，只在明确给出 `--accept-one` 和配对目录时启动。可选输出文件采用独占创建，拒绝覆盖现有记录。接收端最多接受 640 条记录。只允许固定事件名和有限数值、布尔字段，不含音频、文字转写、媒体标题或设备标识。原厂程序仍可能自行写日志。
+6. 活动消失后连续四秒的中性采样只记为观察区间。状态缺失、采样间隔超出一秒、禁麦未解除、标记变化或再次唤醒都会打断观察。带事件的短暂禁麦即使未命中定时采样也会单独记录。`idle_proven`、`raw_mute_proven` 和 `capture_allowed` 始终为假。要判断小爱释放、原始通道静音和正确的恢复时机，仍需实机证据。
+
+### 无硬件构建与复核
+
+在本目录执行。下列操作只做单元测试和交叉编译，不安装软件到音箱、不开麦、不启动接收端。输出使用新建的本地临时目录。
+
+~~~sh
+out=$(mktemp -d)
+go test -race -tags oh2p_trial ./...
+go vet -tags oh2p_trial ./...
+python3 -B -m unittest -v test_receiver
+(cd ../Compact && python3 -B -m unittest -v test_check_lab)
+(cd ../Transport && go test -race -tags oh2p_trial ./...)
+CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -tags oh2p_trial \
+  -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$out/audio-trial" .
+(cd ../Transport && CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build \
+  -tags oh2p_trial -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$out/edge" .)
+~~~
+
+只读复核已持有的私有样本可使用 [文件树比对工具](../Compact/check_lab.py)。需可信的 `unsquashfs` 和两份文件各自的已知校验值。传入完整原始备份和单独的压缩文件系统，均须为本地常规文件，不接受设备或 ZIP。工具在临时目录比对全部条目，检查新增目录、服务声明、链接、权限和配置占位，计算候选文件长度和原系统末尾非填充字节的重叠量。不挂载或执行镜像内的程序。校验值用于确认输入文件一致，不能验证厂商签名。
+
+~~~sh
+python3 -B ../Compact/check_lab.py --base "$LOCAL_SYSTEM0" \
+  --base-sha256 "$EXPECTED_SHA256" --candidate "$LOCAL_SQUASHFS" \
+  --candidate-sha256 "$EXPECTED_CANDIDATE_SHA256"
+~~~
+
 ## 核实范围
 
-已在 Mac 上比对原机备份的音频文件。在无网络、无 USB 的 ARMv7 虚拟机里，用合成状态和测试服务验证解析、拒绝意外版本以及隐私过滤。未在原机 1.62.2 上实际调用这些服务。请勿把运行文件、原厂文件、备份或个人状态提交到代码仓库。
+已在 Mac 上比对原机备份。在隔离 ARMv7 虚拟机里只读挂载实验文件系统，核对原厂指纹并直接检查未配对时的退出行为。另用同源采集代码、模拟服务和受限的本机网络，验证 90 秒限时传输、两次采样之间的短禁麦、重复唤醒、服务异常和断连。未启动原厂系统，未在真实 1.62.2 上调用音频服务。请勿把运行文件、原厂文件、备份或个人状态提交到代码仓库。
 
 相关资料包括 [ubus 的方法结构](https://github.com/openwrt/ubus/blob/master/libubus.h)、[ALSA PCM 共享和软音量](https://www.alsa-project.org/alsa-doc/alsa-lib/pcm_plugins.html) 和 [Linux 输入事件](https://docs.kernel.org/input/event-codes.html)。[公开 OH2P MIoT 规格](https://miot-spec.org/miot-spec-v2/instance?type=urn:miot-spec-v2:device:speaker:0000A015:xiaomi-oh2p:2) 中的麦克风静音、扬声器静音、音量是不同的属性。属性定义不保证本地网络直连、更新延迟或原始语音访问。

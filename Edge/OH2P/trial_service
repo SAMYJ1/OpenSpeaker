@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+# Optional, bounded status observation for a separately paired lab image.
+# Never launch the wake worker, open PCM or change factory services.
+START=99
+USE_PROCD=1
+
+start_service() {
+    [ -f /opt/openspeaker/trial/permit.json ] || return 0
+    [ -x /opt/openspeaker/bin/audio-trial ] || return 0
+    procd_open_instance
+    procd_set_param command /opt/openspeaker/bin/audio-trial --status-once
+    procd_set_param nice 10
+    procd_set_param stdout 0
+    procd_set_param stderr 0
+    procd_close_instance
+}

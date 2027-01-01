@@ -16,9 +16,6 @@ import tempfile
 from collections import Counter
 from pathlib import Path, PurePosixPath
 
-from build import static_arm
-from compile_net import require
-
 LIMIT = 40 * 1024 * 1024
 # Use a random-looking reservation large enough for a test identity and settings.
 # No operational certificate, identity or private key enters the comparison.
@@ -26,6 +23,11 @@ BUDGET = 16 * 1024
 MARK = b"#\n# START OF DATA - DO NOT MODIFY\n#\n"
 NEW_PATHS = ("bin/edge", "bin/spot-lite", "kws/profile.bin")
 SHARED_LIBRARY = "lib/libopenspeaker-alsa.so"
+
+
+def require(condition, why="invalid filesystem input"):
+    if not condition:
+        raise ValueError(why)
 
 
 def sha(data):
@@ -65,7 +67,16 @@ def manifest(pseudo):
 def read_entries(image, pseudo):
     with pseudo.open("xb") as f:
         subprocess.run(
-            ["unsquashfs", "-processors", "1", "-strict-errors", "-no-progress", "-pf", "-", image],
+            [
+                "unsquashfs",
+                "-processors",
+                "1",
+                "-strict-errors",
+                "-no-progress",
+                "-pf",
+                "-",
+                image,
+            ],
             check=True,
             stdin=subprocess.DEVNULL,
             stdout=f,
@@ -73,7 +84,7 @@ def read_entries(image, pseudo):
     return manifest(pseudo)
 
 
-def system_info(image):
+def system_info(image, *, blocks=(131072,)):
     with image.open("rb") as f:
         header = f.read(96)
     require(len(header) == 96 and header[:4] == b"hsqs", "expected a SquashFS filesystem")
@@ -81,8 +92,8 @@ def system_info(image):
     comp, _, flags, _, major, minor = struct.unpack_from("<6H", header, 20)
     used = struct.unpack_from("<Q", header, 40)[0]
     require(
-        comp == 4 and block == 131072 and (major, minor) == (4, 0) and flags & 0x200,
-        "expected XZ, 128 KiB blocks, SquashFS 4.0, no extended attributes",
+        comp == 4 and block in blocks and (major, minor) == (4, 0) and flags & 0x200,
+        "unexpected data block size or format, expected XZ, SquashFS 4.0, no xattrs",
     )
     require(0 < used <= image.stat().st_size)
     return inodes, ts, used
@@ -170,6 +181,8 @@ def repack(temp, label, pseudo, expected, stock, stamp):
 
 
 def measure(base, bundle, expected_hash, shared=None):
+    from build import static_arm
+
     require(
         base.is_file() and not base.is_symlink() and base.stat().st_size <= LIMIT,
         "provide a verified regular file, never a device",
@@ -207,7 +220,8 @@ def measure(base, bundle, expected_hash, shared=None):
         original = folder / "original.pf"
         stock = read_entries(base.resolve(), original)
         require(
-            inodes == len(stock) and "/" in stock and "opt" not in stock, "unexpected base layout"
+            inodes == len(stock) and "/" in stock and "opt" not in stock,
+            "unexpected base layout",
         )
         control = repack(folder, "control", original, stock, stock, stamp)
         stage = folder / "added.pf"

@@ -182,7 +182,7 @@ func serve(ctx context.Context, in io.Reader, out io.Writer, m *microphone, s *s
 	}
 }
 
-func main() {
+func runAudioCLI() {
 	diagnose := flag.Bool("inspect", false, "local read-only profile; no audio or connection")
 	test := flag.Bool("self-test", false, "offline acoustic gate self-test")
 	addr := flag.String("peer", "", "paired host private IPv4:port")

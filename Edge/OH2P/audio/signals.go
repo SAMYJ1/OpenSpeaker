@@ -1,5 +1,5 @@
 // Diagnostic snapshots only. No state returned here authorizes a capture.
-package main
+package audio
 
 import (
 	"bytes"
