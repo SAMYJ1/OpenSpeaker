@@ -6,10 +6,18 @@ struct Snapshot: Codable {
   var ready = false, peaks = [0, 0, 0, 0]
   var frames = 0, sent = 0, played = 0, overlap = 0
   var last = 0, detail = 0, mask = 0, detected = 0, seconds = 0
+  var mute = "unconfirmed", control = "unconfirmed", held = 0
+  var locked = false, verified = false, released = false, violation = false
   var valid: Bool {
     epoch > 0 && (0...3).contains(mode) && (0...20).contains(why) && (0...2).contains(mic)
       && peaks.count == 4 && peaks.allSatisfy { (0...32768).contains($0) }
-      && ready == (mode == 0 && why == 1) && (0...7).contains(mask) && (0...7).contains(detected)
+      && ready == (mode == 0 && why == 1 && !locked)
+      && (0...5000).contains(held) && (!verified || held == 5000)
+      && ["unconfirmed", "reported", "edge", "released"].contains(mute)
+      && ["unconfirmed", "native_signal", "native_heard", "native_confirmed"].contains(control)
+      && (!violation || locked)
+      && (!(mute == "reported" || mute == "edge") || locked) && (0...7).contains(mask)
+      && (0...7).contains(detected)
       && (detected & ~mask) == 0 && (0...300).contains(seconds)
   }
 }
@@ -39,7 +47,7 @@ struct Snapshot: Codable {
     x.mic = 1
     x.detected = 2
     x.last = 19
-    x.frames = 120
+    x.frames = 480
     switch n {
     case 1:
       x.mode = 3
@@ -50,6 +58,7 @@ struct Snapshot: Codable {
       x.overlap = 189
     case 2:
       x.ready = false
+      x.control = "native_confirmed"
       x.why = 7
       x.last = 7
       x.sent = 116
@@ -58,6 +67,26 @@ struct Snapshot: Codable {
       x.ready = false
       x.why = 5
       x.last = 5
+      x.mute = "reported"
+      x.held = 5000
+      x.verified = true
+      x.locked = true
+    case 4:
+      x.why = 8
+      x.last = 7
+      x.detail = 21
+      x.ready = false
+      x.control = "native_signal"
+      x.sent = 360
+      x.played = 180
+      x.overlap = 145
+    case 5:
+      x.mute = "released"
+      x.released = true
+      x.held = 5000
+      x.verified = true
+      x.last = 6
+
     default: break
     }
     demoCase = n
@@ -118,12 +147,35 @@ struct Snapshot: Codable {
     let text = mode == 1 ? "" : names
     send("arm \(s.epoch) \(mode) \(chosen)|\(text)")
   }
+  var muteLabel: String {
+    if s.violation { return "计数异常" }
+    if s.mute == "reported" {
+      return s.verified ? "计数稳定 5 秒" : String(format: "观察中 %.1f / 5 秒", Double(s.held) / 1000)
+    }
+    if s.mute == "edge" { return "标记变化 · 已停止" }
+    if s.mute == "released" { return s.verified && s.released ? "已解除 · 5 秒已核对" : "已解除 · 未验证保持" }
+    return "未独立确认"
+  }
+  var nativeLabel: String {
+    switch s.control {
+    case "native_confirmed": return "两端均检测到"
+    case "native_signal": return "仅音箱信号"
+    case "native_heard": return "仅本地识别"
+    default: return "暂无信号"
+    }
+  }
   func shutdown() {
     send("quit")
     NSApp.terminate(nil)
   }
   var title: String {
     if s.epoch == 0 { return "等待音箱配对" }
+    if s.violation { return "禁麦后计数异常，保持关闭" }
+    if s.mute == "edge" { return "收到禁麦标记变化，方向未确认" }
+    if s.mute == "reported" { return "音箱报告禁麦，收发已停" }
+    if s.control == "native_signal" && s.mute == "unconfirmed" && s.mode == 0 && !s.ready {
+      return "检测到小爱信号，禁麦未确认"
+    }
     if pending { return "正在复核音箱状态" }
     if issue && s.mode == 0 && s.ready { return "请检查称呼或重试" }
     switch s.why {
@@ -145,6 +197,14 @@ struct Snapshot: Codable {
   }
   var guide: String {
     if s.epoch == 0 { return "收到音箱的配对连接后，会先检查型号、分区、禁麦与小爱状态。" }
+    if s.violation { return "在禁麦期间音频计数出现变化。不要继续收音，请结束本轮核对记录。" }
+    if s.mute == "reported" {
+      return s.verified ? "已连续 5 秒收到禁麦状态，计数未变。可短按恢复。恢复后仍要手动开始。" : "先不要说话或按键。保持灯亮，等待 5 秒稳定读数。"
+    }
+    if s.mute == "edge" { return "状态不全。请先检查实体灯，再等音箱发出明确的解除信号。" }
+    if s.control == "native_signal" && !s.ready && s.mode == 0 {
+      return "只收到原生事件。请等小爱答完后单独按禁麦键，保持灯亮 5 秒。"
+    }
     if issue && s.ready { return "请更换称呼再试，不能使用小爱或结束口令。过期的操作也会被拒绝。" }
     switch s.why {
     case 2: return "请说两次「一二三四五」。音箱只上报电平，不发送房间语音。"
@@ -168,6 +228,7 @@ struct Snapshot: Codable {
     if s.last == 16 { return "未收到有效人声信号。请核对禁麦灯并重新测量电平。" }
     if s.last == 17 { return "本地识别未跟上输入，已停止，不会补发旧语音。" }
     if s.last == 6 || s.last == 5 { return "恢复后不会自动开麦。确认灯灭和小爱空闲，再手动开始。" }
+    if s.control == "native_signal" && s.mode == 0 { return "确认小爱空闲。可只短按禁麦键，保持灯亮 5 秒，不喊任何唤醒词。" }
     if s.last == 7 { return "已让路给小爱。等原生对话完全结束，再手动开始。" }
     if !s.ready { return "需要连续 4 秒没有活动提示。仍须确认禁麦灯灭、小爱已空闲。" }
     return "点击开始即确认禁麦灯已灭、小爱空闲。只有第 3 步唤醒后才向 Mac 传语音。"
@@ -177,7 +238,7 @@ struct Snapshot: Codable {
 private let accent = Color(red: 0.02, green: 0.42, blue: 0.45)
 struct Console: View {
   @ObservedObject var m: Supervisor
-  var stateColor: Color { m.s.why == 5 ? .red : (m.s.why == 7 ? .orange : accent) }
+  var stateColor: Color { m.s.locked ? .red : (m.s.why == 7 ? .orange : accent) }
   @ViewBuilder func channels(_ j: Int) -> some View {
     let db = 20 * log10(max(Double(m.s.peaks[j]), 1) / 32768)
     let chosen = j == m.chosen
@@ -257,11 +318,11 @@ struct Console: View {
       }
       if m.demo {
         HStack(spacing: 5) {
-          ForEach(0..<4, id: \.self) { index in
+          ForEach(0..<6, id: \.self) { index in
             Button {
               m.preview(index)
             } label: {
-              Text(["准备就绪", "双向语音", "小爱接管", "实体禁麦"][index])
+              Text(["准备就绪", "双向语音", "小爱接管", "禁麦核验", "信号不明", "解除禁麦"][index])
                 .font(.system(size: 13, weight: .medium)).foregroundStyle(
                   index == m.demoCase ? Color.white : Color.primary
                 )
@@ -277,7 +338,7 @@ struct Console: View {
       }
       HStack(alignment: .center, spacing: 16) {
         Image(
-          systemName: m.s.why == 5
+          systemName: m.s.locked
             ? "mic.slash.fill" : m.s.mode == 0 ? "shield.lefthalf.filled" : "waveform"
         )
         .font(.system(size: 28)).foregroundStyle(stateColor).frame(width: 35)
@@ -289,6 +350,12 @@ struct Console: View {
         Spacer(minLength: 0)
       }.frame(minHeight: 70).padding(14).background(
         stateColor.opacity(0.085), in: RoundedRectangle(cornerRadius: 12))
+      HStack {
+        Label("禁麦  " + m.muteLabel, systemImage: m.s.locked ? "mic.slash.fill" : "mic")
+          .foregroundStyle(m.s.locked ? Color.red : .primary)
+        Spacer()
+        Label("小爱  " + m.nativeLabel, systemImage: "waveform")
+      }.font(.system(size: 13, weight: .medium)).monospacedDigit()
       HStack {
         Text("内部音频").font(.headline)
         Spacer()
@@ -349,7 +416,7 @@ struct Console: View {
     model = Supervisor(demo: demo)
     if args.count == 3 && args[1] == "--render" {
       let root = URL(fileURLWithPath: args[2], isDirectory: true)
-      for index in 0...3 {
+      for index in 0...5 {
         model.preview(index)
         let renderer = ImageRenderer(content: Console(m: model).environment(\.colorScheme, .light))
         renderer.scale = 1.5
@@ -364,7 +431,7 @@ struct Console: View {
     window = NSWindow(contentViewController: NSHostingController(rootView: Console(m: model)))
     window.styleMask = [.titled, .closable, .miniaturizable]
     window.center()
-    window.title = demo ? "OpenSpeaker · RC6 离线预览" : "OpenSpeaker · 受控语音实测"
+    window.title = demo ? "OpenSpeaker · RC6 Mac 复测预览" : "OpenSpeaker · RC6 Mac 复测"
     window.isReleasedWhenClosed = false
     window.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
@@ -397,7 +464,14 @@ struct Console: View {
       mock.preview(3)
       m.update(String(data: try! JSONEncoder().encode(mock.s), encoding: .utf8)!)
       precondition(!m.canStart(1) && !m.canStart(2) && !m.canStart(3))
-      print("PASS: unarmed, demo, manual wake, profile change and physical mute")
+      precondition(m.muteLabel.contains("5 秒"))
+      mock.preview(4)
+      m.update(String(data: try! JSONEncoder().encode(mock.s), encoding: .utf8)!)
+      precondition(m.muteLabel == "未独立确认" && m.nativeLabel == "仅音箱信号" && !m.canStart(1))
+      mock.preview(5)
+      m.update(String(data: try! JSONEncoder().encode(mock.s), encoding: .utf8)!)
+      precondition(m.s.released && m.s.verified && !m.s.locked && m.s.mode == 0)
+      print("PASS: independent mute, ambiguous signal, release, manual wake, no automatic resume")
       return
     }
     let app = NSApplication.shared

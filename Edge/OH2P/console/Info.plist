@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key><string>OpenSpeaker RC6</string>
-  <key>CFBundleDisplayName</key><string>OpenSpeaker RC6 语音面板</string>
-  <key>CFBundleIdentifier</key><string>local.openspeaker.voicepilot.rc6</string>
+  <key>CFBundleDisplayName</key><string>OpenSpeaker RC6 Mac 复测</string>
+  <key>CFBundleIdentifier</key><string>local.openspeaker.voicepilot.rc6.mac</string>
   <key>CFBundleExecutable</key><string>RC6Panel</string>
   <key>CFBundleIconFile</key><string>OpenSpeaker.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
-  <key>CFBundleShortVersionString</key><string>0.4.6</string>
+  <key>CFBundleShortVersionString</key><string>0.4.7</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>

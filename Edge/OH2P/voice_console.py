@@ -7,25 +7,35 @@ import re
 import time
 
 from Edge.OH2P.voice_host import Fault, Listen, Pilot, Probe, check
+from Edge.OH2P.voice_safety import Evidence
 
 
 class Operator:
     def __init__(self):
         self.state = None
+        self.evidence = Evidence()
         self.peaks = [0] * 4
         self.used = 0
         self.since = 0.0
 
     def update(self, state):
         self.state = state
+        self.evidence.update(state)
         self.since = time.monotonic()
         if state.mode == Probe or state.last == 20:
             self.peaks = list(state.peaks)
         return {
             "epoch": state.epoch,
             "mode": state.mode,
+            "verified": self.evidence.verified,
+            "held": min(5000, int(1000 * self.evidence.held)),
+            "locked": self.evidence.locked,
+            "released": self.evidence.released,
+            "violation": self.evidence.violation,
             "why": state.why,
-            "ready": bool(state.ready),
+            "ready": bool(state.ready and not self.evidence.locked),
+            "mute": self.evidence.mute,
+            "control": self.evidence.control,
             "mic": state.mic,
             "peaks": self.peaks,
             "frames": state.captured,
@@ -40,7 +50,13 @@ class Operator:
 
     def choose(self, line):
         m = re.fullmatch(r"arm ([1-9][0-9]{0,7}) ([123]) ([012])", line)
-        if not m or not self.state or not self.state.ready or time.monotonic() - self.since > 0.8:
+        if (
+            not m
+            or self.evidence.locked
+            or not self.state
+            or not self.state.ready
+            or time.monotonic() - self.since > 0.8
+        ):
             return None
         epoch, mode, mic = map(int, m.groups())
         s = self.state
@@ -95,7 +111,7 @@ async def operate(panel, root, window, target, reply, encode, record=None, *, bi
             if record is not None:
                 record(obj)
 
-    pilot = Pilot(notify, reply)
+    pilot = Pilot(notify, reply, evidence=operator.evidence)
 
     async def buttons():
         while True:

@@ -19,11 +19,19 @@ def local_response(assets, notify=None):
     """Prepare the two finite test phrases without a model account or remote provider."""
     if not (assets / "lib/libSpeakerHub.dylib").is_file():
         raise ValueError("未找到本机的离线语音资源")
+    import numpy as np
     from echo import Duplex
     from local_voice import Melo
     from wakeword import DEFAULT_NAME, Detector
 
     from Edge.OH2P.voice_alias import token_list
+
+    class PilotEcho(Duplex):
+        def reset(self):
+            super().reset()
+            # Extend the local outgoing reference only. Retain no more
+            # microphone history and leave the USB application's AEC alone.
+            self.played = np.zeros(len(self.raw) + 32_000, dtype=np.float32)
 
     lib = C.CDLL(str(assets / "lib/libSpeakerHub.dylib"))
     speaker = Melo(lib, assets / "tts")
@@ -43,7 +51,20 @@ def local_response(assets, notify=None):
         raise ValueError("默认发音配置不符")
     detector = Detector(lib, assets / "kws", DEFAULT_NAME)
     try:
-        yield TrialReply(detector, prompts, notify or (lambda _event: None), Duplex), convert
+        priority = Detector(lib, assets / "kws", DEFAULT_NAME)
+        try:
+            yield (
+                TrialReply(
+                    detector,
+                    prompts,
+                    notify or (lambda _event: None),
+                    PilotEcho,
+                    priority_detector=priority,
+                ),
+                convert,
+            )
+        finally:
+            priority.close()
     finally:
         detector.close()
 

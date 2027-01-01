@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from Edge.OH2P.pair_trial import verify_material
 from Edge.OH2P.receive_trial import address, context
+from Edge.OH2P.voice_safety import Evidence
 
 PROTOCOL = "openspeaker-oh2p/6"
 HEADER = struct.Struct("!cIIH")
@@ -119,7 +120,14 @@ class Conversation:
         return max(0.0, self.until - time.monotonic())
 
     def write(self, pcm):
-        check(self.live and self.owner.voice is self and len(pcm) == 1920 and self.pending() < 0.12)
+        check(
+            self.live
+            and self.owner.voice is self
+            and len(pcm) == 1920
+            and self.pending() < 0.12
+            and not self.owner.evidence.locked
+            and time.monotonic() - self.owner.updated <= 0.8
+        )
         self.owner.wire.send(b"W", self.epoch, pcm)
         self.until = max(self.until, time.monotonic()) + 0.02
 
@@ -127,6 +135,10 @@ class Conversation:
         if self.live and self.owner.voice is self:
             self.owner.wire.send(b"F", self.epoch)
             self.until = 0.0
+
+    def native_heard(self):
+        if self.live and self.owner.voice is self:
+            self.owner.evidence.heard = True
 
     def discard(self):
         self.live = False
@@ -136,7 +148,8 @@ class Conversation:
 
 
 class Pilot:
-    def __init__(self, notify, respond=None):
+    def __init__(self, notify, respond=None, *, evidence=None):
+        self.evidence = evidence or Evidence()
         self.notify, self.respond = notify, respond
         self.state = self.voice = self.job = self.wire = None
         self.requested = None
@@ -157,6 +170,7 @@ class Pilot:
             or self.complete
             or self.error
             or not s
+            or self.evidence.locked
             or not s.ready
             or self.requested
             or self.voice
@@ -207,15 +221,26 @@ class Pilot:
         if kind == b"S":
             s = Indicator.decode(epoch, data)
             check(not self.state or s.epoch >= self.state.epoch)
+            self.evidence.update(s)
+            if self.evidence.locked or (self.voice and (s.mode != Listen or s.why != 4)):
+                # Cancel even when the last event precedes the epoch change.
+                self.drop()
+                if self.requested and self.requested[0] == s.epoch:
+                    self.requested = None
+                    self.wire.send(b"X", s.epoch)
             if not self.state or s.epoch != self.state.epoch:
                 self.drop()
                 self.requested = None
             if s.mode:
+                check(not self.evidence.locked and not s.last and not s.detail)
                 check(self.requested == (s.epoch, s.mode, s.mic))
             self.state = s
             self.updated = time.monotonic()
             self.notify("state", s)
             return
+        if self.evidence.locked or time.monotonic() - self.updated > 0.8:
+            self.drop()
+            raise Fault("状态过期或已禁麦，丢弃语音")
         if epoch <= self.ignored:
             return
         s = self.state

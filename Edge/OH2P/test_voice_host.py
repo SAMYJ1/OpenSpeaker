@@ -78,6 +78,9 @@ class Supervision(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Fault):
             old.write(bytes(1920))
         pilot.receive(b"S", 3, state(0, 1))
+        self.assertFalse(pilot.arm(Listen, 0))
+        pilot.receive(b"S", 3, state(0, 6))
+        pilot.receive(b"S", 3, state(0, 1))
         self.assertTrue(pilot.arm(Listen, 0))
         with self.assertRaises(Fault):
             pilot.receive(b"P", 2, bytes(640))
