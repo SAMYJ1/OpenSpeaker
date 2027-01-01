@@ -8,7 +8,7 @@ struct Entry: Equatable, Identifiable {
   var seconds: String { String(format: "+%03d s", time) }
   var detailFault: Bool {
     (95...99).contains(code) || (114...117).contains(code) || (119...131).contains(code)
-      || [103, 104, 108, 109, 133].contains(code)
+      || [103, 104, 108, 109, 133, 134, 137].contains(code)
   }
   var fault: Bool {
     detailFault || (49...60).contains(code) || (70...87).contains(code) || code == 89
@@ -67,6 +67,9 @@ struct Entry: Equatable, Identifiable {
     124: "Mac 身份记录缺失或不匹配", 125: "TLS 握手超时", 126: "对端证书验证失败", 127: "协议或对端身份不匹配",
     128: "内核状态监听器无法创建", 129: "无法监听音频状态目录", 130: "状态事件流失效或中断", 131: "本轮没有取得采样",
     132: "部分音频状态未知，仍禁止收音", 133: "本轮许可在复核时失效或变化",
+    134: "未能验证共享音频组件", 135: "已验证共享路由、采集程序和唤醒词表",
+    136: "RC6 已配对，等待 Mac 操作", 137: "RC6 受控语音会话已中断",
+    138: "RC6 会话正常结束",
   ]
 }
 

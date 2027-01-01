@@ -1,5 +1,7 @@
 # OpenSpeaker · 开放音箱
 
+[OH2P RC6 受控语音试验](Edge/OH2P/RC6.md)另行构建，用于验证音箱内部共享收音、临时自定义唤醒与局域网语音。默认关闭，未完成实机验收。
+
 A macOS voice bridge for smart speakers. Local wake words, a USB audio adapter, and two-way voice sessions through a ChatGPT-signed-in Codex client.
 
 让现有音箱成为语音问答入口。第一版支持在 Apple 芯片 Mac 上，通过 USB 连接 Xiaomi 智能音箱 Pro（OH2P）。音箱保留原厂系统，唤醒词检测运行在 Mac。项目独立开发，与小米、OpenAI 及其他音箱厂商无隶属关系。

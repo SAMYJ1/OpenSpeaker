@@ -146,11 +146,16 @@ const (
 	noSamplesSeen            checkpoint = 131
 	statusIncomplete         checkpoint = 132
 	credentialRecheckFailed  checkpoint = 133
+	voiceProfileMismatch     checkpoint = 134
+	voiceVerified            checkpoint = 135
+	voiceLink                checkpoint = 136
+	voiceDenied              checkpoint = 137
+	voiceComplete            checkpoint = 138
 )
 
 type eventHistory struct {
 	mu      sync.Mutex
-	seen    [credentialRecheckFailed + 1]bool
+	seen    [voiceComplete + 1]bool
 	written int
 	save    func(checkpoint)
 }

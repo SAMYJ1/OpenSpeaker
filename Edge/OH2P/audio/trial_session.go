@@ -81,6 +81,10 @@ func (g grant) matches(cert *x509.Certificate) bool {
 }
 
 func config(dir string, now time.Time) (grant, *tls.Config, error) {
+	return configFor(dir, now, diagProtocol)
+}
+
+func configFor(dir string, now time.Time, protocol string) (grant, *tls.Config, error) {
 	p, err := readGrant(dir)
 	if err != nil || !p.valid(now) {
 		if err == nil {
@@ -112,9 +116,9 @@ func config(dir string, now time.Time) (grant, *tls.Config, error) {
 	}
 	cfg := &tls.Config{
 		Certificates: []tls.Certificate{cert}, RootCAs: roots, MinVersion: tls.VersionTLS13,
-		ServerName: "host.openspeaker.local", NextProtos: []string{diagProtocol},
+		ServerName: "host.openspeaker.local", NextProtos: []string{protocol},
 		VerifyConnection: func(state tls.ConnectionState) error {
-			if state.NegotiatedProtocol != diagProtocol || len(state.PeerCertificates) == 0 || !bytes.Equal(state.PeerCertificates[0].Raw, pin) {
+			if state.NegotiatedProtocol != protocol || len(state.PeerCertificates) == 0 || !bytes.Equal(state.PeerCertificates[0].Raw, pin) {
 				note(negotiatedMismatch)
 				return denied
 			}

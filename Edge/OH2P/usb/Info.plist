@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>local.openspeaker.usbstatus.rc5</string>
+<key>CFBundleIdentifier</key><string>local.openspeaker.usbstatus.rc6</string>
 <key>CFBundleExecutable</key><string>OpenSpeakerUSB</string>
 <key>CFBundleName</key><string>OpenSpeaker USB</string>
-<key>CFBundleDisplayName</key><string>OpenSpeaker USB 启动诊断 RC5</string>
+<key>CFBundleDisplayName</key><string>OpenSpeaker USB 启动诊断 RC6</string>
 <key>CFBundleIconFile</key><string>OpenSpeaker.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.4.5</string>
-<key>CFBundleVersion</key><string>4</string>
+<key>CFBundleShortVersionString</key><string>0.4.6</string>
+<key>CFBundleVersion</key><string>5</string>
 <key>LSMinimumSystemVersion</key><string>26.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

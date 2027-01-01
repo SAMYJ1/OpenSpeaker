@@ -3,11 +3,11 @@ import Foundation
 @main
 struct ReaderTests {
   @MainActor static func main() throws {
-    guard Set(Entry.names.keys) == Set(1...133) else {
-      print("FAIL: RC5 step labels missing")
+    guard Set(Entry.names.keys) == Set(1...138) else {
+      print("FAIL: RC6 step labels missing")
       exit(1)
     }
-    for n in [9, 19, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 63] {
+    for n in [134, 137, 9, 19, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 63] {
       precondition(Entry(id: 0, time: 0, code: n).fault)
     }
     let demo = try Capture.load(URL(fileURLWithPath: CommandLine.arguments[1]))
@@ -68,7 +68,24 @@ struct ReaderTests {
       "rc5-disconnect": 43,
       "rc4-baseline": 77,
     ]
-    precondition(demo.count == expected.count + rc3.count + rc4.count + rc5.count)
+    let rc6 = [
+      "rc6-firm-accepted": 138,
+      "rc6-firm-early": 137,
+      "rc6-firm-bad-kind": 137,
+      "rc6-firm-peer-close": 137,
+      "rc6-case-words": 134,
+      "rc6-case-routes": 134,
+      "rc6-case-alsa": 134,
+      "rc6-case-worker": 134,
+    ]
+    precondition(demo.count == expected.count + rc3.count + rc4.count + rc5.count + rc6.count)
+    for (id, code) in rc6 {
+      let capture = demo.first { $0.id == id }!
+      let monitor = Monitor()
+      for frame in capture.packets { monitor.consume(64, frame) }
+      precondition(monitor.timeline.complete && monitor.timeline.diagnosis?.code == code)
+      precondition(monitor.heading == Entry.names[code])
+    }
     for (id, code) in rc5 {
       guard let scene = demo.first(where: { $0.id == id }), let t = scene.timeline,
         t.diagnosis?.code == code

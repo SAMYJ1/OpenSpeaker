@@ -1,0 +1,409 @@
+import AppKit
+import SwiftUI
+
+struct Snapshot: Codable {
+  var epoch = 0, mode = 0, why = 0, mic = 0
+  var ready = false, peaks = [0, 0, 0, 0]
+  var frames = 0, sent = 0, played = 0, overlap = 0
+  var last = 0, detail = 0, mask = 0, detected = 0, seconds = 0
+  var valid: Bool {
+    epoch > 0 && (0...3).contains(mode) && (0...20).contains(why) && (0...2).contains(mic)
+      && peaks.count == 4 && peaks.allSatisfy { (0...32768).contains($0) }
+      && ready == (mode == 0 && why == 1) && (0...7).contains(mask) && (0...7).contains(detected)
+      && (detected & ~mask) == 0 && (0...300).contains(seconds)
+  }
+}
+@MainActor final class Supervisor: ObservableObject {
+  @Published var s = Snapshot()
+  @Published var names = "小白小白、你好小白"
+  @Published var chosen = 0
+  @Published var attempted = ""
+  @Published var accepted = ""
+  @Published var pending = false
+  @Published var issue = false
+  @Published var demoCase = 0
+  let demo: Bool
+  init(demo: Bool) {
+    self.demo = demo
+    if demo { preview(0) }
+  }
+  func preview(_ n: Int) {
+    guard demo else { return }
+    var x = Snapshot()
+    x.epoch = 3
+    x.why = 1
+    x.ready = true
+    x.seconds = 209
+    x.peaks = [3900, 11307, 6148, 1250]
+    x.mask = 7
+    x.mic = 1
+    x.detected = 2
+    x.last = 19
+    x.frames = 120
+    switch n {
+    case 1:
+      x.mode = 3
+      x.ready = false
+      x.why = 4
+      x.sent = 331
+      x.played = 189
+      x.overlap = 189
+    case 2:
+      x.ready = false
+      x.why = 7
+      x.last = 7
+      x.sent = 116
+      x.played = 9
+    case 3:
+      x.ready = false
+      x.why = 5
+      x.last = 5
+    default: break
+    }
+    demoCase = n
+    chosen = 1
+    accepted = names
+    s = x
+  }
+  var permitted: Bool { s.ready && !demo && !pending && s.mode == 0 && s.seconds > 4 }
+  var validChannel: Bool { (0...2).contains(chosen) && s.mask & (1 << chosen) != 0 }
+  var validNames: Bool {
+    !names.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && names.count <= 96
+      && !names.contains("|") && !names.contains(where: { $0.isNewline })
+  }
+  func canStart(_ m: Int) -> Bool {
+    guard permitted else { return false }
+    switch m {
+    case 1: return true
+    case 2: return validChannel && validNames
+    case 3:
+      return validChannel && validNames && accepted == names && s.detected & (1 << chosen) != 0
+    default: return false
+    }
+  }
+  func update(_ line: String) {
+    guard !demo else { return }
+    if line == "{\"problem\":1}" {
+      issue = true
+      pending = false
+      return
+    }
+    guard let next = try? JSONDecoder().decode(Snapshot.self, from: Data(line.utf8)), next.valid,
+      next.epoch >= s.epoch
+    else {
+      shutdown()
+      return
+    }
+    if next.mode != 0 || s.epoch != next.epoch { pending = false }
+    if next.mode == 1 { accepted = "" }
+    if next.mode == 0 && next.last == 20 && next.mask != 0 && s.mode == 1 {
+      chosen =
+        (0..<3).filter { next.mask & (1 << $0) != 0 }
+        .max(by: { next.peaks[$0] < next.peaks[$1] }) ?? 0
+    }
+    if next.last == 19 && next.detected != 0 && s.mode == 2 { accepted = attempted }
+    s = next
+  }
+  func send(_ text: String) {
+    guard !demo else { return }
+    do { try FileHandle.standardOutput.write(contentsOf: Data((text + "\n").utf8)) } catch {
+      NSApp.terminate(nil)
+    }
+  }
+  func arm(_ mode: Int) {
+    guard canStart(mode) else { return }
+    issue = false
+    pending = true
+    if mode == 2 { attempted = names }
+    let text = mode == 1 ? "" : names
+    send("arm \(s.epoch) \(mode) \(chosen)|\(text)")
+  }
+  func shutdown() {
+    send("quit")
+    NSApp.terminate(nil)
+  }
+  var title: String {
+    if s.epoch == 0 { return "等待音箱配对" }
+    if pending { return "正在复核音箱状态" }
+    if issue && s.mode == 0 && s.ready { return "请检查称呼或重试" }
+    switch s.why {
+    case 1:
+      if s.mask == 0 { return "就绪，等待手动开始" }
+      if s.detected & (1 << chosen) != 0 && names == accepted { return "唤醒已验证，可测试双向语音" }
+      return "可测试本地唤醒"
+    case 2: return "正在测量四路信号"
+    case 3: return "等待本地唤醒"
+    case 4: return "语音已接通"
+    case 5: return "实体禁麦，已停止收发"
+    case 7: return "小爱优先，已让路"
+    case 8: return "等待可信的音箱状态"
+    case 9: return "未确认共享音频路径"
+    case 10: return "请检查媒体音量"
+    case 13, 14, 15, 16, 17: return "本轮已安全停止"
+    default: return s.mode == 0 ? "正在确认小爱空闲" : "状态检查中"
+    }
+  }
+  var guide: String {
+    if s.epoch == 0 { return "收到音箱的配对连接后，会先检查型号、分区、禁麦与小爱状态。" }
+    if issue && s.ready { return "请更换称呼再试，不能使用小爱或结束口令。过期的操作也会被拒绝。" }
+    switch s.why {
+    case 2: return "请说两次「一二三四五」。音箱只上报电平，不发送房间语音。"
+    case 3: return s.mode == 2 ? "请喊一次设定的称呼。此步只做本地识别，识别后立即关麦。" : "请喊设定的称呼。等显示语音已接通，再说一句完整的话。"
+    case 4: return "说完后稍等。听到本地播报，可插话「小爱同学」或短按实体禁麦键。"
+    case 5: return "灯亮时不接收语音。恢复按键不会自动开麦，请等待状态稳定后手动开始。"
+    case 7: return "等小爱完全答完再继续。此处只显示音箱上报的活动提示。"
+    case 8: return "音箱状态暂时不可用或发生变化，保持关闭。请不要重复断电。"
+    case 10: return "音量为零或媒体和混音读数不一致时保持关闭。"
+    default: break
+    }
+    if s.last == 13 {
+      switch s.detail {
+      case 15: return "未看到正在运行的共享输入，未打开独占设备。"
+      case 16: return "共享采集格式、定时器或录音通道未通过。"
+      case 17: return "共享播放或混音异常，已关闭新增助手。"
+      case 22: return "本机授权更新超时，已关麦。"
+      default: return "音频工作进程异常，已关闭当前收发。"
+      }
+    }
+    if s.last == 16 { return "未收到有效人声信号。请核对禁麦灯并重新测量电平。" }
+    if s.last == 17 { return "本地识别未跟上输入，已停止，不会补发旧语音。" }
+    if s.last == 6 || s.last == 5 { return "恢复后不会自动开麦。确认灯灭和小爱空闲，再手动开始。" }
+    if s.last == 7 { return "已让路给小爱。等原生对话完全结束，再手动开始。" }
+    if !s.ready { return "需要连续 4 秒没有活动提示。仍须确认禁麦灯灭、小爱已空闲。" }
+    return "点击开始即确认禁麦灯已灭、小爱空闲。只有第 3 步唤醒后才向 Mac 传语音。"
+  }
+}
+
+private let accent = Color(red: 0.02, green: 0.42, blue: 0.45)
+struct Console: View {
+  @ObservedObject var m: Supervisor
+  var stateColor: Color { m.s.why == 5 ? .red : (m.s.why == 7 ? .orange : accent) }
+  @ViewBuilder func channels(_ j: Int) -> some View {
+    let db = 20 * log10(max(Double(m.s.peaks[j]), 1) / 32768)
+    let chosen = j == m.chosen
+    let good = m.s.mask & (1 << j) != 0
+    let role = j == 3 ? "播放参考" : "麦克风 \(j+1)"
+    let color = j == 3 ? Color.secondary : accent
+    Button(action: { if j < 3 { m.chosen = j } }) {
+      VStack(alignment: .leading, spacing: 8) {
+        HStack {
+          Image(
+            systemName: j == 3 ? "speaker.wave.2" : (chosen ? "checkmark.circle.fill" : "circle")
+          )
+          .foregroundStyle(chosen ? color : .secondary)
+          Text(role).font(.system(size: 13, weight: .medium)).foregroundStyle(.primary)
+        }
+        Text(m.s.peaks[j] == 0 ? "—" : String(format: "%.1f dB", db))
+          .font(.system(size: 18, weight: .medium, design: .rounded)).monospacedDigit()
+        GeometryReader { geo in
+          Capsule().fill(Color.secondary.opacity(0.14)).overlay(alignment: .leading) {
+            Capsule().fill(color).frame(width: max(0, geo.size.width * CGFloat(1 + db / 72)))
+          }
+        }.frame(height: 5)
+        Text(j == 3 ? "仅观察" : (good ? (chosen ? "已选用" : "可选择") : "待测量"))
+          .font(.caption).foregroundStyle(chosen ? color : .secondary)
+      }.frame(maxWidth: .infinity, alignment: .leading).padding(13)
+        .background(
+          chosen ? color.opacity(0.07) : Color.secondary.opacity(0.045),
+          in: RoundedRectangle(cornerRadius: 10)
+        )
+        .overlay {
+          RoundedRectangle(cornerRadius: 10).strokeBorder(
+            chosen ? color.opacity(0.65) : Color.secondary.opacity(0.15))
+        }
+    }.buttonStyle(.plain).disabled(j == 3 || m.s.mode != 0 || !good || m.pending)
+  }
+  @ViewBuilder func phase(_ n: Int, _ title: String, _ detail: String, _ icon: String) -> some View
+  {
+    let current = m.s.mode == n
+    let ok =
+      n == 1
+      ? m.s.mask != 0
+      : (n == 2 ? m.s.detected & (1 << m.chosen) != 0 && m.names == m.accepted : m.s.overlap > 0)
+    HStack(spacing: 13) {
+      ZStack {
+        RoundedRectangle(cornerRadius: 9).fill((current ? accent : Color.secondary).opacity(0.09))
+        Image(systemName: icon).font(.system(size: 17, weight: .medium)).foregroundStyle(
+          current ? accent : .secondary)
+      }.frame(width: 38, height: 38)
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 6) {
+          Text("\(n)  " + title).font(.system(size: 14, weight: .semibold))
+          if ok { Image(systemName: "checkmark.circle.fill").foregroundStyle(accent) }
+        }
+        Text(detail).font(.system(size: 12)).foregroundStyle(.secondary)
+      }
+      Spacer()
+      Button {
+        m.arm(n)
+      } label: {
+        Text(current ? "进行中" : ok ? "重新测试" : "开始").frame(minWidth: 64)
+      }
+      .buttonStyle(.borderedProminent).controlSize(.regular).tint(accent).disabled(!m.canStart(n))
+    }.padding(.vertical, 8)
+  }
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      HStack {
+        Image(systemName: "hifispeaker.2.fill").font(.system(size: 24)).foregroundStyle(accent)
+        Text("OpenSpeaker").font(.system(size: 20, weight: .bold))
+        Text("OH2P  /  RC6").font(.system(size: 12, weight: .medium, design: .monospaced))
+          .foregroundStyle(.secondary)
+        Spacer()
+        Text(m.demo ? "离线演示" : (m.s.epoch > 0 ? "Wi-Fi 已配对   \(m.s.seconds)s" : "等待 Wi-Fi"))
+          .monospacedDigit().font(.system(size: 12, weight: .medium)).foregroundStyle(accent)
+          .padding(.vertical, 5).padding(.horizontal, 10).background(
+            accent.opacity(0.10), in: Capsule())
+      }
+      if m.demo {
+        HStack(spacing: 5) {
+          ForEach(0..<4, id: \.self) { index in
+            Button {
+              m.preview(index)
+            } label: {
+              Text(["准备就绪", "双向语音", "小爱接管", "实体禁麦"][index])
+                .font(.system(size: 13, weight: .medium)).foregroundStyle(
+                  index == m.demoCase ? Color.white : Color.primary
+                )
+                .padding(.vertical, 6).frame(maxWidth: .infinity)
+                .background(
+                  index == m.demoCase ? accent : Color.clear, in: RoundedRectangle(cornerRadius: 8)
+                )
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+          }
+        }.padding(3).background(
+          Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+      }
+      HStack(alignment: .center, spacing: 16) {
+        Image(
+          systemName: m.s.why == 5
+            ? "mic.slash.fill" : m.s.mode == 0 ? "shield.lefthalf.filled" : "waveform"
+        )
+        .font(.system(size: 28)).foregroundStyle(stateColor).frame(width: 35)
+        VStack(alignment: .leading, spacing: 5) {
+          Text(m.title).font(.system(size: 19, weight: .semibold))
+          Text(m.guide).font(.system(size: 13)).lineSpacing(2).fixedSize(
+            horizontal: false, vertical: true)
+        }
+        Spacer(minLength: 0)
+      }.frame(minHeight: 70).padding(14).background(
+        stateColor.opacity(0.085), in: RoundedRectangle(cornerRadius: 12))
+      HStack {
+        Text("内部音频").font(.headline)
+        Spacer()
+        Text("48 kHz  ·  峰值 dBFS").font(.caption).foregroundStyle(.secondary)
+      }
+      HStack(spacing: 9) { ForEach(0..<4, id: \.self) { j in channels(j) } }
+      VStack(alignment: .leading, spacing: 6) {
+        HStack {
+          Text("临时唤醒词").font(.headline)
+          if m.demo {
+            Text(m.names).font(.body).frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.horizontal, 10).padding(.vertical, 5).background(
+                .secondary.opacity(0.055), in: RoundedRectangle(cornerRadius: 6))
+          } else {
+            TextField("小白小白、你好小白", text: $m.names).textFieldStyle(.roundedBorder)
+              .disabled(m.pending || m.s.mode != 0)
+          }
+        }
+        Text("可填 1 至 4 个称呼，用顿号分隔。改词或换麦后，请先测本地唤醒。").font(.caption).foregroundStyle(.secondary)
+      }
+      VStack(spacing: 2) {
+        phase(1, "共享收音", "说两遍「一二三四五」，测量四路峰值。", "slider.horizontal.3")
+        Divider()
+        phase(2, "本地唤醒", "音箱本地识别称呼，不传语音。", "waveform.badge.mic")
+        Divider()
+        phase(3, "双向语音", "唤醒后传给本机，使用本地测试播报。", "arrow.left.arrow.right")
+      }
+      HStack(spacing: 14) {
+        Label("上行 \(m.s.sent)", systemImage: "arrow.up")
+        Label("下行 \(m.s.played)", systemImage: "arrow.down")
+        Text("收播重叠 \(m.s.overlap) 帧")
+        Spacer()
+        Text(m.demo ? "模拟数据 · 未连接设备" : "不保存录音").foregroundStyle(.secondary)
+      }.font(.system(size: 12)).monospacedDigit()
+      Divider()
+      HStack {
+        Text(m.demo ? "本窗口不会开麦或联网" : "灯灭且小爱空闲时，才可手动开始。")
+          .font(.callout).foregroundStyle(.secondary)
+        Spacer()
+        if !m.demo {
+          Button("停止并关麦") { m.send("stop") }.disabled(m.s.mode == 0 && !m.pending).foregroundStyle(
+            .red)
+        }
+        Button(m.demo ? "关闭预览" : "结束本轮") { m.shutdown() }
+      }
+    }.padding(24).frame(width: 620)
+      .background(Color(nsColor: .windowBackgroundColor))
+      .tint(accent)
+  }
+}
+
+@MainActor final class Delegate: NSObject, NSApplicationDelegate {
+  var window: NSWindow!
+  var model: Supervisor!
+  func applicationDidFinishLaunching(_ note: Notification) {
+    let args = CommandLine.arguments
+    let demo = args.count != 2 || args[1] != "--paired-panel"
+    model = Supervisor(demo: demo)
+    if args.count == 3 && args[1] == "--render" {
+      let root = URL(fileURLWithPath: args[2], isDirectory: true)
+      for index in 0...3 {
+        model.preview(index)
+        let renderer = ImageRenderer(content: Console(m: model).environment(\.colorScheme, .light))
+        renderer.scale = 1.5
+        guard let cg = renderer.cgImage,
+          let d = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
+        else { exit(1) }
+        let u = root.appendingPathComponent("rc6-panel-\(index).png")
+        try! d.write(to: u, options: .withoutOverwriting)
+      }
+      exit(0)
+    }
+    window = NSWindow(contentViewController: NSHostingController(rootView: Console(m: model)))
+    window.styleMask = [.titled, .closable, .miniaturizable]
+    window.center()
+    window.title = demo ? "OpenSpeaker · RC6 离线预览" : "OpenSpeaker · 受控语音实测"
+    window.isReleasedWhenClosed = false
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    if !demo {
+      DispatchQueue.global(qos: .userInitiated).async {
+        while let line = readLine() {
+          if line.utf8.count > 1024 { break }
+          DispatchQueue.main.async { self.model.update(line) }
+        }
+        DispatchQueue.main.async { NSApp.terminate(nil) }
+      }
+    }
+  }
+  func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
+}
+@main struct ConsoleApp {
+  @MainActor static func main() {
+    let args = CommandLine.arguments
+    if args.dropFirst() == ["--self-test"] {
+      let m = Supervisor(demo: false)
+      precondition(!m.canStart(1))
+      let mock = Supervisor(demo: true)
+      precondition(mock.s.valid && !mock.canStart(3))
+      m.update(String(data: try! JSONEncoder().encode(mock.s), encoding: .utf8)!)
+      m.accepted = m.names
+      m.chosen = 1
+      precondition(m.canStart(3))
+      m.names = "星河星河"
+      precondition(!m.canStart(3) && m.canStart(2))
+      mock.preview(3)
+      m.update(String(data: try! JSONEncoder().encode(mock.s), encoding: .utf8)!)
+      precondition(!m.canStart(1) && !m.canStart(2) && !m.canStart(3))
+      print("PASS: unarmed, demo, manual wake, profile change and physical mute")
+      return
+    }
+    let app = NSApplication.shared
+    let owner = Delegate()
+    app.setActivationPolicy(args.contains("--render") ? .prohibited : .regular)
+    app.delegate = owner
+    app.run()
+  }
+}

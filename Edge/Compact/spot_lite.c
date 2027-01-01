@@ -43,6 +43,29 @@ static int live, decision;
  * reclassify the original speaker's wake or the end-of-conversation signal. */
 static const uint16_t native_word[] = {179, 124, 184, 140, 213, 179, 159};
 static const uint16_t exit_word[] = {127, 108, 139, 215, 80, 160, 88, 150};
+static int phrases_ok(void){
+    for (int i = 0; i < nwords; i++)
+        for (int j = 0; j < nwords; j++) {
+            if (i == j)
+                continue;
+            Phrase *a = words + i, *b = words + j;
+            if (a->count == b->count && !memcmp(a->token, b->token, a->count * 2))
+                return 0;
+            if (a->flag != WAKE || b->flag == WAKE)
+                continue;
+            if (a->count <= b->count && !memcmp(a->token, b->token, a->count * 2))
+                return 0;
+            for (int k = 0; k + b->count <= a->count; k++)
+                if (!memcmp(a->token + k, b->token, b->count * 2))
+                    return 0;
+        }
+    return 1;
+}
+
+#ifdef OS_VOICE_ALIASES
+#include "alias_decoder.h"
+#endif
+
 static int profile(FILE *f) {
     char magic[8];
     uint16_t dims[2];
@@ -78,21 +101,7 @@ static int profile(FILE *f) {
     }
     if (reserved != (NATIVE | END))
         return 0;
-    for (int i = 0; i < nwords; i++)
-        for (int j = 0; j < nwords; j++) {
-            if (i == j)
-                continue;
-            Phrase *a = words + i, *b = words + j;
-            if (a->count == b->count && !memcmp(a->token, b->token, a->count * 2))
-                return 0;
-            if (a->flag != WAKE || b->flag == WAKE)
-                continue;
-            if (a->count <= b->count && !memcmp(a->token, b->token, a->count * 2))
-                return 0;
-            for (int k = 0; k + b->count <= a->count; k++)
-                if (!memcmp(a->token + k, b->token, b->count * 2))
-                    return 0;
-        }
+    if (!phrases_ok())return 0;
     memset(by_pair, -1, sizeof(by_pair));
     history = calloc((size_t)pairs * CONTEXT, sizeof(float));
     if (!history)
@@ -273,11 +282,18 @@ static void decode(const float *encoded) {
 int main(int argc, char **argv) {
     if (argc != 2)
         return 2;
-    FILE *f = fopen(argv[1], "rb");
-    if (!f)
-        return 3;
-    int loaded = profile(f);
-    fclose(f);
+    int loaded;
+#ifdef OS_VOICE_ALIASES
+    if (strcmp(argv[1], "--aliases") == 0) {
+        loaded = custom_profile(stdin);
+    } else
+#endif
+    {
+        FILE *f = fopen(argv[1], "rb");
+        if (!f)return 3;
+        loaded = profile(f);
+        fclose(f);
+    }
     if (!loaded) {
         free(history);
         return 4;

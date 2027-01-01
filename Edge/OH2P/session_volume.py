@@ -125,16 +125,21 @@ def insert_devices(pseudo, destination, entries, files):
 
 def stage(inputs, device, window, target):
     """Only within temporary_material. Caller owns and closes that context."""
+    return _stage(inputs, device, window, target, checked_master, "private-status.squashfs")
+
+
+def _stage(inputs, device, window, target, validate, filename):
+    require(filename in ("private-status.squashfs", "private-voice.squashfs"))
     root = device.parent
     require(device.name == "device" and not root.is_symlink() and root.is_dir())
     require(root.stat().st_uid == os.getuid() and not root.stat().st_mode & 0o077)
     require(window.may_start())
     verify_material(root, window, target)
-    volume = root / "private-status.squashfs"
+    volume = root / filename
     require(not volume.exists() and not volume.is_symlink())
     with tempfile.TemporaryDirectory(dir=root, prefix="verify-") as tmp:
         d = Path(tmp).resolve()
-        entries = checked_master(inputs, d)
+        entries = validate(inputs, d)
         names = {p.name for p in device.iterdir()}
         require(names == DEVICE_FILES and window.may_start())
         files = {name: (device / name).read_bytes() for name in sorted(DEVICE_FILES)}

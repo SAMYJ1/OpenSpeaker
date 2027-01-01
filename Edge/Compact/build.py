@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
 
-def compile_worker(target, out, work, zig):
+def compile_worker(target, out, work, zig, *, aliases=False):
     flags = [
         "-O3",
         "-std=c11",
@@ -30,6 +30,8 @@ def compile_worker(target, out, work, zig):
         HERE / "spot_lite.c",
         "parameters.S",
     ]
+    if aliases:
+        flags.extend(["-DOS_VOICE_ALIASES", "alias_weights.S"])
     if target == "armv7":
         command = [
             zig,
@@ -51,6 +53,8 @@ def compile_worker(target, out, work, zig):
         command = ["clang", *flags]
     subprocess.run([*command, "-o", out], cwd=work, check=True)
     data = out.read_bytes()
+    if aliases:
+        require(data.count((work / "alias_weights.bin").read_bytes()) == 1)
     constants = (work / "constants.bin").read_bytes()
     require(
         len(constants) > 0 and data.count(constants) == 1,
@@ -102,7 +106,13 @@ def build(args):
         (dest / "kws").mkdir()
         (dest / "kws/profile.bin").write_bytes(config)
         compile_all(model, work)
-        compile_worker(args.target, dest / "bin/spot-lite", work, args.zig)
+        if args.voice_aliases:
+            from alias_weights import extract
+
+            extract(model, work)
+        compile_worker(
+            args.target, dest / "bin/spot-lite", work, args.zig, aliases=args.voice_aliases
+        )
         compile_edge(args.target, dest / "bin/edge")
         if args.target == "armv7":
             for path in (dest / "bin").iterdir():
@@ -131,6 +141,11 @@ if __name__ == "__main__":
     parser.add_argument("--target", choices=("armv7", "mac"), required=True)
     parser.add_argument("--model", type=Path, default=ROOT / "build/assets/kws")
     parser.add_argument("--wake", default=DEFAULT_NAME)
+    parser.add_argument(
+        "--voice-aliases",
+        action="store_true",
+        help="Embed the fixed decoder for supervised, temporary vocabulary changes",
+    )
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--out", type=Path, required=True)
     build(parser.parse_args())
