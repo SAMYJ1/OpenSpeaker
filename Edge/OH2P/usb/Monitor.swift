@@ -134,6 +134,7 @@ final class Monitor: ObservableObject {
     case 7: return "USB 诊断已断开"
     case 8: return "收到不完整或无效的记录"
     case 64:
+      if !timeline.complete { return "正在收齐分段记录" }
       if timeline.complete && timeline.rows.count == 1 { return "USB 已就绪，等待状态服务" }
       if timeline.complete && timeline.rows.last?.code == 2 { return "状态服务已运行，等待主程序" }
       return timeline.diagnosis?.label ?? "已连接"
@@ -145,7 +146,7 @@ final class Monitor: ObservableObject {
     if !showingDemo && status != 64 {
       switch status {
       case 0: return "仅查找 OH2P。未连接时也可以用离线回放查看示例。"
-      case 1: return "原厂系统和 RC1 都没有日志接口。RC2 若回退到音频模式也会显示此状态。"
+      case 1: return "原厂系统和 RC1 都没有日志接口。RC2 或 RC3 回退到音频模式时也会显示此状态。"
       case 2: return "检测到专用接口。等设备时间推进后，再显示本轮记录。"
       case 3: return "为避免读错设备，已停止打开接口。"
       case 4: return "未找到预期的单向接口。未占用音频设备。"
@@ -156,12 +157,32 @@ final class Monitor: ObservableObject {
       default: return "不使用网络、麦克风或系统调试终端。"
       }
     }
+    if !timeline.complete { return "长记录会分成多页。收齐后才判断进度或中断原因。" }
     let key = timeline.diagnosis?.code
     let caption: String
     switch key {
     case 1: caption = "只看到 USB 准备记录。若持续没有 S99，检查启动服务是否被调度。"
     case 2: caption = "看到 S99 入口，尚未看到主程序进入。优先检查程序加载与进程启动。"
-    case 11, 12, 13, 14: caption = "未确认正在使用第 0 组，设备没有继续向 Mac 发起连接。"
+    case 4, 5, 6, 7, 8, 61, 62:
+      caption = "正在核对只读挂载、分区表和设备信息。步骤 10 表示第 0 组已确认。"
+    case 9, 19, 49:
+      caption = "停止使用未识别或格式异常的启动参数。只记录类别，不显示实际参数。"
+    case 11, 12, 13, 14:
+      caption = "没有足够的一致证据确认第 0 组。请保留保护检查，先核对启动记录。"
+    case 50, 51, 52:
+      caption = "需要唯一的只读系统挂载。使用覆盖层时，须确认它对应的只读系统。"
+    case 53, 60:
+      caption = "启动参数、挂载设备和内核块设备编号必须指向同一分区。"
+    case 54, 55, 56:
+      caption = "请核对分区表中的唯一 system0 和实际挂载对象。不会改用其他系统。"
+    case 57, 58, 59:
+      caption = "内核必须确认名称是 system0，容量为 40 MiB，且设备信息完整。"
+    case 63:
+      caption = "复核期间挂载对象发生变化，诊断已停止。请勿反复重启。"
+    case 10:
+      caption = "已通过分区检查。接下来核验版本、原厂文件与临时许可。"
+    case 32, 36, 38, 40, 42:
+      caption = "网络阶段已经开始。请同时核对 Mac 的 TCP、TLS 和配对计数。"
     case 15: caption = "版本或原厂文件指纹不一致。该构建仅适配 OH2P 1.62.2。"
     case 17, 21, 27, 30, 45: caption = "复核本轮许可、证书期限和设备系统日期。仅能正确报时不足以确认日期。"
     case 20, 22, 23, 24, 26, 29, 46: caption = "检查最后一条等待记录，区分校时、音频目录、私网地址和网段。"

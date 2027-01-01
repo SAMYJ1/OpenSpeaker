@@ -7,16 +7,21 @@ struct Entry: Equatable, Identifiable {
   var label: String { Self.names[code] ?? "不可识别" }
   var seconds: String { String(format: "+%03d s", time) }
   var fault: Bool {
-    [11, 12, 13, 14, 15, 17, 21, 26, 27, 28, 29, 30, 33, 34, 35, 37, 39, 41, 43, 45, 47].contains(
-      code)
+    (49...60).contains(code)
+      || [
+        9, 11, 12, 13, 14, 15, 17, 19, 21, 26, 27, 28, 29, 30, 33, 34,
+        35, 37, 39, 41, 43, 45, 47, 63,
+      ].contains(code)
   }
   var wait: Bool { [20, 22, 23, 24].contains(code) }
   static let names: [Int: String] = [
     1: "USB 诊断接口准备就绪", 2: "进入 S99 状态服务", 3: "诊断主程序已启动",
+    4: "开始交叉核对启动分区", 5: "启动参数指明了系统分区名", 6: "启动参数给出了分区编号",
+    7: "根设备使用通用别名", 8: "启动参数未指定根设备", 9: "根设备标识不支持",
     10: "已识别第 0 组", 11: "未取得内核启动参数", 12: "无法确认启动槽位",
     13: "启动目标不符或标识冲突", 14: "数字分区与挂载信息不一致或缺失",
     15: "系统版本或原厂文件不匹配", 16: "版本和原厂音频文件核验通过",
-    17: "未取得有效的本地许可", 18: "已加载本次许可",
+    17: "未取得有效的本地许可", 18: "已加载本次许可", 19: "UBI 分区标识不支持",
     20: "等待设备自行校时", 21: "授权已过期或剩余时间不足", 22: "等待音频服务状态目录",
     23: "等待私网 IPv4 地址", 24: "尚未找到与 Mac 同网段的接口",
     25: "连续两次就绪检查通过", 26: "启动等待超时", 27: "时钟退回授权期之前",
@@ -27,6 +32,12 @@ struct Entry: Equatable, Identifiable {
     40: "Mac 已确认就绪", 41: "无法建立状态目录监听", 42: "开始状态观察",
     43: "状态会话中断", 44: "设备结束状态观察", 45: "会话中授权已到期",
     46: "诊断进程被取消", 47: "网络或目标主机不可达", 48: "设备时钟进入有效期",
+    49: "启动参数格式异常", 50: "未取得挂载记录", 51: "无法唯一确定系统挂载",
+    52: "未确认只读 SquashFS 根文件系统", 53: "根设备与实际挂载不一致",
+    54: "未取得 MTD 分区表", 55: "分区记录重复或格式异常", 56: "实际挂载未对应到 system0",
+    57: "分区容量与 40 MiB 不符", 58: "分区设备信息不完整", 59: "内核设备名与 system0 不符",
+    60: "块设备编号与挂载记录不符", 61: "已定位覆盖层下的只读系统", 62: "已定位直接挂载的只读系统",
+    63: "复核时系统挂载已变化",
   ]
 }
 
@@ -77,7 +88,13 @@ struct Timeline {
   private(set) var expected = 0
   var complete: Bool { expected > 0 && rows.count == expected }
   var diagnosis: Entry? {
-    let relevant = rows.last(where: { $0.fault && ![12, 43].contains($0.code) })
+    // A late second page can arrive first. Until the set is complete, do
+    // not label a missed or failed stage. Keep the specific failure visible
+    // when it is followed by a compatibility code (14, 12, 28 or 43).
+    guard complete else { return nil }
+    let relevant =
+      rows.last(where: { $0.fault && ![12, 14, 28, 43].contains($0.code) })
+      ?? rows.last(where: { $0.fault && ![12, 43].contains($0.code) })
     if let relevant, rows.last?.fault == true { return relevant }
     if let last = rows.last, [26, 46].contains(last.code),
       let waiting = rows.last(where: { $0.wait })

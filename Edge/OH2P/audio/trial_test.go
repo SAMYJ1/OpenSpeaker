@@ -173,3 +173,8 @@ func TestBoundedSuccess(t *testing.T) {
 		t.Fatal("no end")
 	}
 }
+
+// Parser-only cases. The real trial also requires mounted system evidence.
+func firstSlot(raw []byte) bool {
+	return slotWithEvidence(raw, func(id string) bool { return id == "system0" })
+}

@@ -108,7 +108,8 @@ static bool unbound_audio(void) {
 }
 
 static bool known(unsigned char v) {
-  return (v >= 1 && v <= 3) || (v >= 10 && v <= 18) || (v >= 20 && v <= 48);
+  // RC3 fills the remaining fixed codes. The history holds 64 rows.
+  return v >= 1 && v <= 63;
 }
 
 // One 64-byte page holds 16 three-byte events. A reader that arrives late

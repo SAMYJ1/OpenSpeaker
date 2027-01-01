@@ -12,13 +12,13 @@ import (
 	"time"
 )
 
-func matchedSystem() bool {
+func (g *slotGuard) matchedSystem() bool {
 	b, err := os.ReadFile("/proc/cmdline")
 	if err != nil || len(b) == 0 {
 		note(slotMissing)
 		return false
 	}
-	if !slotWithEvidence(b, liveMTD) {
+	if !slotWithEvidence(b, func(id string) bool { return g.confirm(id, readSlotField) }) {
 		note(slotUnconfirmed)
 		return false
 	}
@@ -71,8 +71,9 @@ func Main() {
 	note(entered)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	err := runTrial(ctx, grantRoot, matchedSystem, func(ctx context.Context, w io.Writer) error {
-		if !matchedSystem() {
+	check := new(slotGuard).matchedSystem
+	err := runTrial(ctx, grantRoot, check, func(ctx context.Context, w io.Writer) error {
+		if !check() {
 			note(recheckFailed)
 			return denied
 		}

@@ -14,7 +14,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
@@ -109,66 +108,6 @@ func config(dir string, now time.Time) (grant, *tls.Config, error) {
 		},
 	}
 	return p, cfg, nil
-}
-
-// Only unambiguous, exact names in known boot selection fields count.
-// Unrecognized block numbers or an ambiguous hint do not permit a trial.
-func firstSlot(raw []byte) bool {
-	return slotWithEvidence(raw, nil)
-}
-
-func slotWithEvidence(raw []byte, numericRoot func(string) bool) bool {
-	if len(raw) == 0 || len(raw) > 16384 {
-		return false
-	}
-	system := false
-	seen := map[string]bool{}
-	for _, field := range strings.Fields(string(raw)) {
-		k, v, ok := strings.Cut(field, "=")
-		if !ok {
-			continue
-		}
-		switch k {
-		case "root", "ubi.mtd", "boot_part", "boot_source", "androidboot.slot_suffix", "androidboot.slot":
-			if seen[k] {
-				note(slotConflict)
-				return false
-			}
-			seen[k] = true
-			id := v
-			if k == "ubi.mtd" {
-				id, _, _ = strings.Cut(v, ",")
-			}
-			switch k {
-			case "root", "ubi.mtd":
-				switch id {
-				case "system0", "/dev/mtd/by-name/system0", "/dev/block/by-name/system0", "ubi0:system0":
-					system = true
-				case "system1", "/dev/mtd/by-name/system1", "/dev/block/by-name/system1", "ubi0:system1":
-					note(slotConflict)
-					return false
-				default:
-					if k != "root" || numericRoot == nil || !numericRoot(id) {
-						if strings.HasPrefix(id, "/dev/mtdblock") {
-							note(mtdUnconfirmed)
-						}
-						return false
-					}
-					system = true
-				}
-			case "androidboot.slot_suffix", "androidboot.slot":
-				note(slotConflict)
-				// No established mapping to the two vendor slots.
-				return false
-			case "boot_part", "boot_source":
-				if id != "boot0" && id != "system0" {
-					note(slotConflict)
-					return false
-				}
-			}
-		}
-	}
-	return system
 }
 
 type timeoutWriter struct {
