@@ -150,6 +150,9 @@ class InstallationCounts:
             "desktopCommand",
             "desktopReply",
             "speaking",
+            "warmReady",
+            "warmHit",
+            "warmJoining",
             "voiceEnd",
             "recall",
         ):

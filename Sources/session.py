@@ -129,6 +129,19 @@ class VoiceTrack(AudioStreamTrack):
         self.gate = None
         self.frames_sent = 0
         self.quiet_tail = 0
+        self._wake = None
+
+    def park(self, *, silence=False):
+        # A short reservation withholds RTP. A longer one sends only
+        # generated zeroes while the input queue remains inaccessible.
+        self.paused = True
+        self.clear()
+        self._wake = None if silence else asyncio.Event()
+
+    def activate(self):
+        self.paused = False
+        if self._wake is not None:
+            self._wake.set()
 
     def push(self, pcm, *, quiet=False):
         if len(pcm) != 640:
@@ -149,6 +162,9 @@ class VoiceTrack(AudioStreamTrack):
             self.queue.get_nowait()
 
     async def recv(self):
+        if self._wake is not None:
+            await self._wake.wait()
+            self._wake = None
         loop = asyncio.get_running_loop()
         if self.clock is None:
             self.clock = loop.time()
@@ -369,6 +385,9 @@ class Live:
         self.ready = asyncio.Event()
         self.answer = asyncio.get_running_loop().create_future()
         self.channel = None
+        self.parked = False
+        self.opening = None
+        self.invalid = asyncio.Event()
 
     async def append_text(self, role, text):
         await self.client.request(
@@ -379,7 +398,9 @@ class Live:
 
     def fail(self, reason="语音连接中断，请重新唤醒。"):
         if not self.done:
-            self.signal("failed", reason)
+            self.invalid.set()
+            if not self.parked:
+                self.signal("failed", reason)
 
     def event(self, name, data):
         if self.done:
@@ -418,14 +439,17 @@ class Live:
             while not self.done:
                 f = await track.recv()
                 for a in rx.resample(f):
-                    if not self.done:
+                    if not self.done and self.active:
                         pcm = bytes(a.planes[0])[: a.samples * 2]
-                        self.audio(pcm)
+                        self.deliver_audio(pcm)
         except MediaStreamError:
             if not self.done:
                 self.fail()
         except Exception:  # noqa: BLE001 - never print private media or transport data
             self.fail("USB 音频输出失败。")
+
+    def deliver_audio(self, pcm):
+        self.audio(pcm)
 
     def transport_event(self, data):
         """Implemented by the active voice protocol. Audio is always passed through."""
@@ -433,7 +457,16 @@ class Live:
     def before_audio(self):
         """Send optional per-wake state only after the data channel opens."""
 
-    async def connect(self):
+    def prime(self, *, silence=False):
+        """One fresh, input-less connection, never an old conversation."""
+        if self.done or self.active or self.opening is not None:
+            raise BridgeError("不能重复预连接。")
+        self.parked = True
+        self.mic.park(silence=silence)
+        self.opening = asyncio.create_task(self._prepare())
+        return self.opening
+
+    async def _prepare(self):
         self.client.handler = self.event
         # Initial login includes a full allowance check. On later wakes we
         # can negotiate transport during refresh, but never send the wake's
@@ -454,10 +487,22 @@ class Live:
                 await asyncio.gather(*checks, return_exceptions=True)
         else:
             await self.negotiate()
+
+    async def connect(self):
+        if self.opening is None:
+            await self._prepare()
+        else:
+            await self.opening
+            # The open session receives live quota updates. Revalidate the
+            # account before unblocking RTP and before sending any recall.
+            await self.client.check_account()
+        if self.invalid.is_set():
+            raise BridgeError("语音会话已失效，请重新唤醒。")
         if not self.done and (not self.mic.gate or self.mic.gate()):
+            self.parked = False
             self.before_audio()
             self.active = True
-            self.mic.paused = False
+            self.mic.activate()
             self.signal("ready", "")
 
     async def negotiate(self):
@@ -517,7 +562,11 @@ class Live:
         if self.done:
             return
         self.done = True
-        self.client.handler = None
+        if self.opening:
+            self.opening.cancel()
+            await asyncio.gather(self.opening, return_exceptions=True)
+        if getattr(self.client, "handler", None) == self.event:
+            self.client.handler = None
         self.mic.paused = True
         self.mic.clear()
         for t in self.tasks:

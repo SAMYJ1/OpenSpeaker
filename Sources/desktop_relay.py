@@ -212,10 +212,18 @@ class BoundVoiceClient(Codex):
                 "includedThreadIds"
             ) == [self.target]
         else:
-            permitted = method in self.extra_methods and params.get("threadId") == self.target
+            permitted = (
+                method in BoundVoiceClient.extra_methods and params.get("threadId") == self.target
+            )
         if not permitted:
             raise BridgeError("此连接仅服务于绑定的桌面会话。")
         return await self.request(method, params, limit=15)
+
+
+class BoundTextClient(BoundVoiceClient):
+    """Same desktop restrictions, with the turn used by local text chat."""
+
+    extra_methods = BoundVoiceClient.extra_methods | {"turn/start"}
 
 
 class DesktopRelay:
@@ -224,6 +232,7 @@ class DesktopRelay:
     def __init__(self, tasks, target, scope, emit, *, interval=0.55, timeout=180):
         self.tasks = tasks
         self.voice_client = None
+        self.reader = None
         self.target = str(uuid.UUID(target))
         self.scope = scope
         self.emit = emit
@@ -244,6 +253,8 @@ class DesktopRelay:
         return bool(self.latest and time.monotonic() - self.last_time < 3600)
 
     def clear(self):
+        if self.reader:
+            self.reader.forget()
         self.latest = self.running = None
         self.last = self.same_query = ""
         self.last_time = 0.0
@@ -271,6 +282,8 @@ class DesktopRelay:
             self.last_time = time.monotonic()
             self.last = message
             self.emit("desktopStatus", message)
+            if self.reader and self.resolved:
+                self.reader.prepare(voice_safe(message))
 
     def start(self, request):
         if self.closed or not self.scope or not request or len(request) > 1400:

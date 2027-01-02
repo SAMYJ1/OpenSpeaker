@@ -17,6 +17,7 @@ final class Studio: ObservableObject {
   #else
   let isHome = false
   #endif
+  @Published var preconnect = "off"
   @Published var homeState = "offline"
   @Published var desktopStatus = ""
   @Published var phase = "off"
@@ -268,6 +269,7 @@ final class Studio: ObservableObject {
       case "level": peak = min(1, (o["value"] as? Double ?? 0) * 4)
       case "remaining": seconds = o["value"] as? Int ?? 0
       case "error": message = text
+      case "preconnect": preconnect = text
       case "desktopStatus": desktopStatus = text
       case "dialogueCleared": history = []
       case "home": homeState=text
@@ -333,6 +335,7 @@ final class Studio: ObservableObject {
     micDown()
   }
   private func micDown() {
+    preconnect = "off"
     stockBusy = false
     phase = "off"
     working = false

@@ -14,6 +14,7 @@
     @AppStorage("wake-v2") private var name = "小白小白、你好小白"
     @AppStorage("mode-v1") private var mode = "chat"
     @AppStorage("window-v1") private var seconds = 45
+    @AppStorage("home.preconnect") private var leadTime = 180
     @AppStorage("home.replyGain") private var replyGain = 8.0
     @AppStorage("cue-v1") private var cue = true
     @AppStorage("task-controls-v2") private var tasks = true
@@ -66,6 +67,9 @@
       if studio.homeState == "muted" { return "自定义语音已停止，解除后回到本地待唤醒。" }
       if studio.listening && studio.seconds > 0 { return "还可直接追问 \(studio.seconds) 秒，说「你挂断」即可结束。" }
       if studio.homeState == "standby" {
+        if !external && voice == "codex" && studio.preconnect == "ready" {
+          return "GPT-Live 已预连接，直接说「\(firstName)」就能开始。"
+        }
         return external
           ? "说「\(firstName)」，就能与 \(studio.connections.label) 对话。" : "说「\(firstName)，现在有哪些任务在跑？」"
       }
@@ -84,6 +88,7 @@
         "transport": "home", "name": name, "mode": mode, "seconds": seconds, "cue": cue,
         "voice": external ? "melo" : voice, "tasks": !external && tasks, "details": details,
         "duplex": true, "replyGain": Int(replyGain),
+        "preconnect": external || voice != "codex" ? 0 : leadTime,
         "desktopThread": studio.connections.linkedDesktop ?? "",
       ]
     }
@@ -227,9 +232,25 @@
               } else {
                 Picker("", selection: $voice) {
                   Text("Codex · GPT-Live").tag("codex")
-                  Text("本机 · MeloTTS").tag("melo")
+                  Text("本机快答 · MeloTTS").tag("melo")
                 }
                 .pickerStyle(.segmented).labelsHidden().gridCellColumns(2)
+              }
+            }
+            if !external && voice == "codex" {
+              GridRow {
+                Text("预连接")
+                Picker("预连接", selection: $leadTime) {
+                  Text("关闭").tag(0)
+                  Text("20 秒").tag(20)
+                  Text("3 分钟").tag(180)
+                }.labelsHidden().pickerStyle(.segmented)
+                Text(
+                  studio.preconnect == "ready"
+                    ? "已就绪" : studio.preconnect == "connecting" ? "准备中" : "按需连接"
+                )
+                .font(.caption)
+                .foregroundStyle(studio.preconnect == "ready" ? jade : Color.secondary)
               }
             }
             GridRow {
@@ -256,7 +277,9 @@
           Text(
             external
               ? "唤醒后由本机转写，文字交给选中的 Agent。"
-              : voice == "codex" ? "唤醒后向 GPT-Live 发送对话语音，使用当前订阅额度。" : "本机识别与朗读，只将问答文字交给 Codex。"
+              : voice == "codex"
+                ? (leadTime == 0 ? "唤醒后才连接 GPT-Live，使用当前订阅额度。" : "预连接可能占用订阅额度。3 分钟模式仅发数字静音，唤醒前不传房间声音。")
+                : "报时、日期、简单算术和已有结果由本机快答，其他问题交给 Codex。"
           )
           .font(.caption).foregroundStyle(.secondary).frame(
             maxWidth: .infinity, alignment: .leading)
@@ -286,6 +309,7 @@
       .onChange(of: replyGain) { _, v in
         if !preview { studio.setReplyGain(Int(v)) }
       }
+      .onChange(of: leadTime) { _, _ in changed() }
       .onChange(of: mode) { _, _ in changed() }
       .onChange(of: seconds) { _, _ in changed() }
       .onChange(of: tasks) { _, _ in changed() }

@@ -11,7 +11,12 @@ from pathlib import Path
 import numpy as np
 from agents import AcpClient, AgentSpec
 from bridge import Engine
-from desktop_relay import BoundVoiceClient, DesktopRelay, desktop_request
+from desktop_relay import (
+    BoundTextClient,
+    BoundVoiceClient,
+    DesktopRelay,
+    desktop_request,
+)
 from echo import Duplex
 from handoff import Handoff, canonical
 from home_lan import Receiver
@@ -55,6 +60,27 @@ def receiver_gain(pcm, factor):
         .astype("<i2")
         .tobytes()
     )
+
+
+class RoomFilter:
+    """A single 16 kHz mic stream with a short linear-phase rumble filter."""
+
+    def __init__(self):
+        # Preserve 126 past samples between 20 ms frames. Four ms delay.
+        pos = np.arange(-63, 64, dtype=float)
+        lo = (165 / 8000) * np.sinc(pos * (165 / 8000)) * np.hanning(len(pos))
+        self.kernel = -lo / lo.sum()
+        self.kernel[63] += 1
+        self.past = np.zeros(126, dtype=float)
+        self.gain = 48.0
+
+    def process(self, pcm):
+        x = np.concatenate((self.past, np.frombuffer(pcm, dtype="<i2")))
+        self.past = x[-126:].copy()
+        y = np.convolve(x, self.kernel, mode="valid")
+        limited = min(48.0, 24000.0 / max(1.0, np.max(np.abs(y))))
+        self.gain = min(limited, self.gain * 1.02)
+        return np.rint(y * self.gain).astype("<i2").tobytes()
 
 
 class ExternalChat:
@@ -108,6 +134,13 @@ class Household:
         self.external = self.spec.key != "codex"
         self.local = self.external or config.get("voice", "codex") == "melo"
         self.desktop = None
+        self.preconnect = config.get("preconnect", 0)
+        if self.preconnect not in (0, 20, 180) or self.local:
+            self.preconnect = 0
+        self.spare = self.watcher = None
+        self.expires = 0.0
+        self.retiring = set()
+        self.phase = None
         self.desktop_id = config.get("desktopThread") if not self.external else None
         self.tasks = bool(config.get("tasks", True)) and not self.external
         self.turns = self.rec = self.speaker = self.client = self.det = None
@@ -175,8 +208,8 @@ class Household:
         if self.client:
             await self.client.close()
         folder = Path(self.tmp.name)
-        if self.desktop_id and not self.local:
-            c = BoundVoiceClient(folder, self.desktop_id)
+        if self.desktop_id:
+            c = (BoundTextClient if self.local else BoundVoiceClient)(folder, self.desktop_id)
         else:
             c = (TextClient if self.local else Codex)(folder)
         try:
@@ -200,9 +233,75 @@ class Household:
                     )
                 self.desktop = self.hub.desktop
                 self.desktop.voice_client = c if isinstance(c, BoundVoiceClient) else None
+                self.desktop.reader = self.speaker if self.local else None
         except BaseException:
             await c.close()
             raise
+
+    def _discard(self, voice):
+        ending = asyncio.create_task(voice.close())
+        self.retiring.add(ending)
+        ending.add_done_callback(self.retiring.discard)
+
+    def _pop(self):
+        voice, self.spare = self.spare, None
+        watcher, self.watcher = self.watcher, None
+        if watcher and watcher is not asyncio.current_task():
+            watcher.cancel()
+        if voice:
+            self.hub.send("preconnect", "off")
+        return voice
+
+    def revoke(self):
+        voice = self._pop()
+        if voice:
+            self._discard(voice)
+
+    async def close_spare(self):
+        self.revoke()
+        if self.retiring:
+            await asyncio.gather(*tuple(self.retiring), return_exceptions=True)
+
+    async def _watch(self, voice):
+        try:
+            await asyncio.wait_for(asyncio.shield(voice.opening), 29)
+            if self.spare is voice and not voice.invalid.is_set():
+                self.expires = time.time() + self.preconnect
+                self.hub.send("preconnect", "ready")
+                self.counts.record("warmReady", None)
+                await asyncio.wait_for(voice.invalid.wait(), self.preconnect)
+        except (BridgeError, OSError, TimeoutError, RuntimeError, ValueError):
+            pass
+        finally:
+            if self.spare is voice:
+                self.revoke()
+
+    def prepare(self):
+        if (
+            not self.preconnect
+            or self.phase != "standby"
+            or self.stop.is_set()
+            or self.spare
+            or self.hub.engine
+            or not self.client
+            or not self.client.account_scope
+            or not self.client.proc
+            or self.client.proc.returncode is not None
+        ):
+            return
+        self.hub.send("preconnect", "connecting")
+        # Do not attach the task relay, recall, or any speaker callbacks.
+        self.spare = NativeVoice(
+            self.client,
+            lambda *_: None,
+            lambda *_: None,
+            self.hub.tasks,
+            controls=self.tasks,
+            handoff=self.handoff,
+        )
+        self.expires = time.time() + 29
+        self.spare.prime(silence=self.preconnect > 20)
+        self.watcher = asyncio.create_task(self._watch(self.spare))
 
     def _make(self, client, signal, play):
         def audio(pcm):
@@ -211,9 +310,27 @@ class Household:
         scope = self.spec if self.external else client.account_scope
         recall = self.hub.dialogue.begin(scope)
         if not self.local:
-            voice = NativeVoice(
-                client, signal, audio, self.hub.tasks, controls=self.tasks, handoff=self.handoff
-            )
+            voice = self._pop()
+            if voice and (
+                voice.client is not client
+                or voice.done
+                or voice.invalid.is_set()
+                or time.time() >= self.expires
+                or (
+                    voice.opening.done()
+                    and (voice.opening.cancelled() or voice.opening.exception() is not None)
+                )
+            ):
+                self._discard(voice)
+                voice = None
+            if voice:
+                self.counts.record("warmHit" if voice.opening.done() else "warmJoining", None)
+                voice.signal = voice.channel_tasks.signal = signal
+                voice.audio = audio
+            else:
+                voice = NativeVoice(
+                    client, signal, audio, self.hub.tasks, controls=self.tasks, handoff=self.handoff
+                )
             voice.channel_tasks.desktop = self.desktop
             voice.channel_tasks.aliases = self.aliases
             voice.channel_tasks.clear_dialogue = self.hub.clear_dialogue
@@ -229,6 +346,7 @@ class Household:
             controls=self.tasks,
             handoff=self.handoff,
         )
+        local.quick = not self.external
         local.desktop = self.desktop
         local.aliases = self.aliases
         local.clear_dialogue = self.hub.clear_dialogue
@@ -273,19 +391,17 @@ class Household:
                 if engine.duplex:
                     io.render = engine.duplex.render
                 last = 0.0
-                gain = 16
+                conditioner = RoomFilter()
                 while not self.stop.is_set() and io.can_send() and engine.live and not engine.ended:
                     for _ in range(5):
                         raw = io.read()
                         if raw is None or engine.ended:
                             break
-                        peak = max(map(abs, memoryview(raw).cast("h")), default=0)
-                        if peak > 0:
-                            gain = min(gain, max(1, 16000 // peak))
-                        pcm = receiver_gain(raw, gain)
+                        pcm = conditioner.process(raw)
                         engine.frame(pcm)
                         if time.monotonic() - last > 0.2:
-                            self.hub.send("level", round(min(1.0, peak * gain / 32768), 3))
+                            peak = max(map(abs, memoryview(pcm).cast("h")), default=0)
+                            self.hub.send("level", round(min(1.0, peak / 32768), 3))
                             last = time.monotonic()
                     await engine.tick()
                     await asyncio.sleep(0.006)
@@ -302,6 +418,7 @@ class Household:
                         self.acp = None
                     self.hub.send("level", 0)
                     self.hub.send("remaining", 0)
+                    self.prepare()
 
     def notify(self, key, value):
         if key == "homeBoard":
@@ -309,6 +426,11 @@ class Household:
             return
         self.hub.send(key, value)
         if key == "home":
+            self.phase = value
+            if value == "standby":
+                self.prepare()
+            elif value != "conversation":
+                self.revoke()
             if value == "connected":
                 self.counts.record("connected", None)
             self.hub.send("stock", value == "native")
@@ -342,6 +464,7 @@ class Household:
                 server = make_receiver(self.turn, self.notify, self.words)
             await server.run(self.stop)
         finally:
+            await self.close_spare()
             if self.client:
                 await self.client.close()
             if self.acp:
@@ -351,6 +474,9 @@ class Household:
             if self.rec:
                 await asyncio.to_thread(self.rec.close)
             if self.speaker:
+                if self.desktop and self.desktop.reader is self.speaker:
+                    self.desktop.reader = None
+                self.speaker.forget()
                 await asyncio.to_thread(self.speaker.close)
             if self.turns:
                 await asyncio.to_thread(self.turns.close)

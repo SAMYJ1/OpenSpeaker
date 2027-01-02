@@ -108,6 +108,23 @@ class PlayTests(unittest.TestCase):
         self.assertEqual(io.meters()["maxGapMs"], 70)
         self.assertTrue(all(type(x) is int for x in io.meters().values()))
 
+    def test_room_filter_rejects_rumble_and_keeps_speech_continuous(self):
+        from home_voice import RoomFilter
+
+        def output(hz, scale):
+            f = RoomFilter()
+            x = np.rint(scale * np.sin(2 * np.pi * hz * np.arange(16000) / 16000)).astype("<i2")
+            chunks = [f.process(block.tobytes()) for block in np.split(x, 50)]
+            self.assertTrue(all(len(frame) == 640 for frame in chunks))
+            return np.frombuffer(b"".join(chunks), "<i2").astype(float)
+
+        clean = output(925, 50)
+        self.assertGreater(clean.std(), 1000)
+        self.assertLess(output(52, 50).std(), clean.std() / 6)
+        self.assertLess(np.max(np.abs(output(640, 30000))), 32000)
+        self.assertFalse(output(0, 0).any())
+        self.assertLess(max(abs(np.diff(clean)[319::320])), 1100)
+
     def test_response_gain_has_headroom_and_does_not_amplify_silence(self):
         from home_voice import reply_gain
 

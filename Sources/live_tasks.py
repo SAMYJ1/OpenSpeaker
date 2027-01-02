@@ -416,6 +416,8 @@ class NativeVoice(Live):
             service, signal, self.publish_receipt, enabled=controls, handoff=handoff
         )
         self.recall = ""
+        self.context_pending = False
+        self.early_output = False
         self.preview_id = None
         self.preview = None
         super().__init__(client, signal, audio)
@@ -426,6 +428,10 @@ class NativeVoice(Live):
         if self.mic.gate and not self.mic.gate():
             return
         lane = self.channel_tasks
+        if self.opening and not lane.origin:
+            self.context_pending = True
+            return
+        self.context_pending = False
         if (
             lane.origin
             and self.mic.frames_sent == 0
@@ -450,6 +456,22 @@ class NativeVoice(Live):
         finally:
             self.recall = ""
 
+    def on_first_speech(self):
+        if self.context_pending and self.channel_tasks.origin:
+            self.before_audio()
+
+    def deliver_audio(self, pcm):
+        # Some warmed peers start a turn immediately after a context hint.
+        # Never play an unrequested greeting over the beginning of the question.
+        if self.opening:
+            if not self.channel_tasks.origin:
+                if max(map(abs, memoryview(pcm).cast("h")), default=0) > 125:
+                    self.early_output = True
+                return
+            if self.early_output and not self.channel_tasks.latest:
+                return
+        self.audio(pcm)
+
     @property
     def voice_confirmation(self):
         return self.channel_tasks.pending_confirmation
@@ -461,8 +483,15 @@ class NativeVoice(Live):
         await self.append_text("user", message)
 
     def transport_event(self, data):
-        if self.channel_tasks.closed or (self.mic.gate and not self.mic.gate()):
+        if isinstance(data, dict) and data.get("type") == "session.closed":
+            self.fail("语音连接已结束，请重新唤醒。")
             return
+        if self.parked or self.channel_tasks.closed or (self.mic.gate and not self.mic.gate()):
+            return
+        if self.opening and not self.channel_tasks.origin and isinstance(data, dict):
+            turn = data.get("turn")
+            if isinstance(turn, dict) and turn.get("role") == "assistant":
+                return
         self.channel_tasks.packet(data)
         if (
             not isinstance(data, dict)
@@ -535,5 +564,7 @@ class NativeVoice(Live):
 
     async def close(self):
         # Stop the media immediately, independently of the task lane.
+        if self.parked:
+            self.channel_tasks.enabled = False
         self.preview = None
         await asyncio.gather(super().close(), self.channel_tasks.close())

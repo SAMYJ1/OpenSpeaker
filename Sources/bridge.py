@@ -419,6 +419,8 @@ class Engine:
         voice = bool(flags & VOICE)
         self.live.channel_tasks.input(voice, self.out_speech)
         if voice:
+            if getattr(self.live, "context_pending", False):
+                self.live.on_first_speech()
             if not self.prev_voice:
                 self.utterance += 1
             self.cue_after = 0
@@ -638,6 +640,9 @@ class Engine:
                 self.state_change("listening")
             return
         if self.prev_voice:
+            if getattr(self.live, "quick", False) and self.live.try_quick():
+                self.prev_voice = False
+                self.state_change("waiting")
             return
         if hasattr(self.live, "flush_sentence"):
             self.live.flush_sentence()

@@ -4,6 +4,7 @@ import asyncio
 import ctypes as C
 import re
 import threading
+import time
 
 import numpy as np
 from session import BridgeError
@@ -18,6 +19,8 @@ class Waveform(C.Structure):
 
 
 def pronounce(text):
+    if re.fullmatch(r"[零一二三四五六七八九十]。?", text.strip()):
+        return "是" + text.strip().rstrip("。") + "。"
     text = re.sub(r"(?i)codex", "扣戴克斯", text)
     text = re.sub(r"(?i)chatgpt", "chat G P T", text)
     text = re.sub(r"(?i)gpt", "G P T", text)
@@ -33,6 +36,9 @@ class Melo:
         self.lock = threading.Lock()
         self.tts = None
         self.closed = False
+        self.prepared = None
+        self.prepared_at = 0.0
+        self.prepared_text = ""
         lib.mb_speaker_new.argtypes = [C.c_char_p]
         lib.mb_speaker_new.restype = C.c_void_p
         lib.mb_speak.argtypes = [C.c_void_p, C.c_char_p]
@@ -76,7 +82,36 @@ class Melo:
             finally:
                 self.lib.mb_speech_free(chunk)
 
+    def forget(self):
+        if self.prepared is not None:
+            self.prepared.cancel()
+        self.prepared = None
+        self.prepared_text = ""
+
+    def prepare(self, text):
+        # Only the latest verified desktop answer. No captured audio or files.
+        if self.closed or not text or len(text) > 168:
+            return
+        if self.prepared_text == text and time.monotonic() - self.prepared_at < 180:
+            return
+        self.forget()
+        self.prepared_text = text
+        self.prepared_at = time.monotonic()
+        self.prepared = asyncio.create_task(asyncio.to_thread(self.generate, text))
+        self.prepared.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+        asyncio.get_running_loop().call_later(180, self._expire, self.prepared_at)
+
+    def _expire(self, stamp):
+        if stamp == self.prepared_at:
+            self.forget()
+
     async def __call__(self, text):
+        if (
+            self.prepared is not None
+            and text == self.prepared_text
+            and time.monotonic() - self.prepared_at < 180
+        ):
+            return await asyncio.shield(self.prepared)
         return await asyncio.to_thread(self.generate, text)
 
 
