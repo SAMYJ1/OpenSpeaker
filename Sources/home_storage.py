@@ -148,6 +148,8 @@ class InstallationCounts:
             "stop",
             "connected",
             "desktopCommand",
+            "desktopReply",
+            "speaking",
             "voiceEnd",
             "recall",
         ):

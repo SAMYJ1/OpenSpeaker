@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from aiortc.exceptions import InvalidStateError
 from call_state import end_requested
-from desktop_relay import desktop_request
+from desktop_relay import desktop_request, followup
 from handoff import canonical
 from narration import voice_safe
 from session import BridgeError, Live
@@ -68,7 +68,8 @@ CHECKING = (
 )
 QUERY_CONTEXT = _context_hint(CHECKING)
 DESKTOP_CONTEXT = _context_hint(
-    "用户明确叫桌面助手、要求使用插件或 Computer Use 时，本机会把要求送到已绑定的桌面会话。"
+    "用户叫桌面助手、要求使用插件或 Computer Use，或要核对个人 GitHub 仓库、邮件和日程时，"
+    "本机会通过已绑定的桌面会话查询。询问上一次查询的结果也由本机核对。"
     "这一类请求只需简短回应正在转交。不要自己回答、猜测是否可用或声称已经操作。"
     "等本机提供管家回执后，只朗读其中的真实结果。其他话题仍然正常回答。"
 )
@@ -92,7 +93,9 @@ class TaskChannel:
         self.aliases = ()
         self.clear_dialogue = None
         self.desktop = None
-        self.desktop_waits = set()
+        self.desktop_waits = {}
+        self.desktop_hint_id = None
+        self.progress_after = 8.0
         self.clock = clock
         self.handoff = handoff
         self.closed = False
@@ -129,7 +132,10 @@ class TaskChannel:
 
     @property
     def busy(self):
-        return bool(self.worker and not self.worker.done()) or self.awaiting_audio
+        return (
+            bool(self.desktop_waits or (self.worker and not self.worker.done()))
+            or self.awaiting_audio
+        )
 
     def input(self, voice, overlap):
         # Acoustic evidence is used ONLY for command provenance, not turn taking.
@@ -220,13 +226,20 @@ class TaskChannel:
             return
         self.signal("user", text[:450])
         if origin and self.desktop and not (self.service.pending or self.service.draft):
-            request = desktop_request(text)
+            request = desktop_request(
+                text, recent=getattr(self.desktop, "recent", False), aliases=self.aliases
+            )
             if request:
                 self.signal("desktopCommand", True)
                 job = self.desktop.start(request)
-                waiter = asyncio.create_task(self._desktop_reply(job))
-                self.desktop_waits.add(waiter)
-                waiter.add_done_callback(self.desktop_waits.discard)
+                if job in self.desktop_waits.values():
+                    if not followup(request):
+                        return
+                    waiter = asyncio.create_task(self._pending_update(job))
+                else:
+                    waiter = asyncio.create_task(self._desktop_reply(job, followup(request)))
+                self.desktop_waits[waiter] = job
+                waiter.add_done_callback(self.desktop_waits.pop)
                 return
         if not origin or (not self.enabled and not self.handoff):
             return
@@ -237,12 +250,21 @@ class TaskChannel:
         if not self.worker or self.worker.done():
             self.worker = asyncio.create_task(self._run())
 
-    async def _desktop_reply(self, job):
+    async def _pending_update(self, job):
+        if not self.closed and not job.done():
+            await self._receipt("还在核对，稍后可以问结果。")
+
+    async def _desktop_reply(self, job, checking=False):
         # The client owns the task. A hangup cancels delivery to the old
         # speaker but cannot cancel the accepted work or wake a new session.
         try:
+            done, _ = await asyncio.wait({job}, timeout=0.35 if checking else self.progress_after)
+            if not done and not self.closed:
+                # Do not interpret a queue acknowledgement as a successful task.
+                await self._pending_update(job)
             result = await asyncio.shield(job)
             if result and not self.closed:
+                self.signal("desktopReply", True)
                 await self._receipt(voice_safe(result))
         except (BridgeError, OSError, TimeoutError):
             if not self.closed:
@@ -252,7 +274,9 @@ class TaskChannel:
         await asyncio.sleep(0.65)
         if not self.closed and uid == self.latest and uid in self.active:
             message = ANSWER_DIRECTLY
-            if self.enabled and uid == self.task_hint_id:
+            if self.desktop and uid == self.desktop_hint_id:
+                message = "正在等待本机核对桌面请求，只需简短应声，不能自行猜测结果。"
+            elif self.enabled and uid == self.task_hint_id:
                 message = CHECKING
             elif self.enabled:
                 message += (
@@ -401,6 +425,17 @@ class NativeVoice(Live):
             return
         if self.mic.gate and not self.mic.gate():
             return
+        lane = self.channel_tasks
+        if (
+            lane.origin
+            and self.mic.frames_sent == 0
+            and self.mic.queue.qsize() > self.mic.quiet_tail
+        ):
+            # A slow negotiation can outlast the acoustic evidence window.
+            # This is still the same wake's buffered speech. Start the clock
+            # when it can reach the peer; never carry confirmation authority.
+            lane.origin = Origin(lane.origin.seq, "", lane.origin.overlap)
+            lane.recent = lane.clock()
         if self.channel_tasks.desktop:
             with contextlib.suppress(InvalidStateError, OSError):
                 self.channel.send(DESKTOP_CONTEXT)
@@ -464,8 +499,14 @@ class NativeVoice(Live):
         action = intent(snippet)
         hint = None
         if self.channel_tasks.desktop and (
-            desktop_request(snippet) or snippet.startswith("桌面助手")
+            desktop_request(
+                snippet,
+                recent=getattr(self.channel_tasks.desktop, "recent", False),
+                aliases=self.channel_tasks.aliases,
+            )
+            or snippet.startswith("桌面助手")
         ):
+            self.channel_tasks.desktop_hint_id = self.preview_id
             hint = DESKTOP_CONTEXT
         elif self.channel_tasks.enabled and action and action.op in ("new", "append"):
             hint = DRAFT_CONTEXT

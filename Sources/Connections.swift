@@ -173,7 +173,7 @@ struct ConnectionsView: View {
                 get: { draft.desktopEnabled == true },
                 set: { draft.desktopEnabled = $0 }
               )).font(.headline).toggleStyle(.switch).controlSize(.small)
-              Text("说「桌面助手，帮我……」或明确要求使用插件、技能、Computer Use。只有这类请求会进入指定会话，沿用客户端的审批和历史记录。")
+              Text("说「桌面助手，帮我……」或直接查询 GitHub 仓库、个人日程和邮件。这些请求会进入指定会话，沿用客户端的权限审批和历史记录。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
               if draft.desktopEnabled == true {
                 TextField("ChatGPT 本地会话链接或 ID", text: Binding(

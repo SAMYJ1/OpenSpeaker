@@ -105,7 +105,7 @@ struct TaskPanel: View {
           Image(systemName: "macwindow").foregroundStyle(tone)
           VStack(alignment: .leading, spacing: 4) {
             Text("ChatGPT 桌面助手").font(.callout.weight(.semibold))
-            Text(studio.desktopStatus.isEmpty ? "试试说「桌面助手，帮我用 GitHub 查仓库」" : studio.desktopStatus)
+            Text(studio.desktopStatus.isEmpty ? "可直接说「核对我的 GitHub 仓库列表」" : studio.desktopStatus)
               .lineLimit(3).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
               .fixedSize(horizontal: false, vertical: true)
           }

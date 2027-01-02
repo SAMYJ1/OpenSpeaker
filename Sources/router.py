@@ -199,12 +199,19 @@ class RoutedVoice:
                 return
             self.tasks.expire()
             if self.desktop and not (self.tasks.pending or self.tasks.draft):
-                request = desktop_request(text)
+                request = desktop_request(
+                    text, recent=getattr(self.desktop, "recent", False), aliases=self.aliases
+                )
                 if request:
                     self.signal("user", text[:380])
                     self.signal("desktopCommand", True)
-                    result = await asyncio.shield(self.desktop.start(request))
+                    job = self.desktop.start(request)
+                    done, _ = await asyncio.wait({job}, timeout=8)
+                    if not done and not self.done:
+                        await self._speak("还在核对，稍后可以问结果。")
+                    result = await asyncio.shield(job)
                     if not self.done and result:
+                        self.signal("desktopReply", True)
                         await self._speak(result)
                     return
             action = intent(text, self.tasks.pending is not None) if self.controls else None

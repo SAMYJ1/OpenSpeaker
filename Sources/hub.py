@@ -63,6 +63,9 @@ class Hub:
                 pass
             if self.dialogue.expire():
                 self.send("dialogueCleared", True)
+            if self.desktop and self.desktop.latest and not self.desktop.recent:
+                self.desktop.clear()
+                self.send("desktopStatus", "")
             fired = self.tasks.dirty.is_set()
             self.tasks.dirty.clear()
             self.tasks.expire()
@@ -358,6 +361,9 @@ class Hub:
 
     def clear_dialogue(self):
         self.dialogue.clear()
+        if self.desktop:
+            self.desktop.clear()
+            self.send("desktopStatus", "")
         self.send("dialogueCleared", True)
 
     def accept(self, msg):

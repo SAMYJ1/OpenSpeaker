@@ -153,18 +153,19 @@ class VoiceTrack(AudioStreamTrack):
         if self.clock is None:
             self.clock = loop.time()
         await asyncio.sleep(max(0, self.clock - loop.time()))
-        self.clock = max(self.clock + 0.02, loop.time() - 0.02)
+        # After a joined wake the connection can be seconds behind capture.
+        # Drain buffered packets faster, keeping every syllable and the original
+        # 20 ms RTP timestamps. Return to wall time before the queue runs dry.
+        catching_up = not self.paused and self.queue.qsize() > 8
+        tick = 0.008 if catching_up else 0.020
+        self.clock = max(self.clock + tick, loop.time() - 0.002)
         if self.gate and not self.gate():
             self.paused = True
             self.clear()
         if self.paused or self.queue.empty():
             pcm = bytes(640)
         else:
-            # A wake and question in a single breath can queue seconds of
-            # speech during WebRTC setup. At equal capture and transmit rates
-            # that lag would persist for every later interruption. Catch up
-            # only when the entire backlog is at least 240 ms of quiet. Keep
-            # recent samples and the normal, continuous RTP clock.
+            # Only discard samples when the entire queue is confirmed quiet.
             pending = self.queue.qsize()
             if pending >= 12 and self.quiet_tail >= pending:
                 for _ in range(pending - 3):
@@ -224,6 +225,10 @@ class Codex:
         await self.check()
 
     async def check(self):
+        await self.check_account()
+        await self.refresh_limits()
+
+    async def check_account(self):
         profile = await self.request("account/read", {"refreshToken": False})
         account = profile.get("account") or {}
         self.plan = subscription(account)
@@ -231,6 +236,8 @@ class Codex:
         if self.account_scope and current != self.account_scope:
             raise BridgeError("登录账号已更换，请重启 OpenSpeaker 再核对任务。")
         self.account_scope = current
+
+    async def refresh_limits(self):
         allowance(await self.request("account/rateLimits/read", {}))
         self.last_check = time.monotonic()
 
@@ -321,6 +328,10 @@ class Codex:
 async def ephemeral(client, rules):
     if time.monotonic() - client.last_check > 20:
         await client.check()
+    return await _new_thread(client, rules)
+
+
+async def _new_thread(client, rules):
     cfg = {
         "cwd": str(client.cwd),
         "ephemeral": True,
@@ -424,7 +435,33 @@ class Live:
 
     async def connect(self):
         self.client.handler = self.event
-        self.tid = await ephemeral(self.client, self.rules)
+        # Initial login includes a full allowance check. On later wakes we
+        # can negotiate transport during refresh, but never send the wake's
+        # buffered speech or private recall until verification has succeeded.
+        client = self.client
+        if not client.plan or not client.account_scope:
+            await client.check()
+            await self.negotiate()
+        elif time.monotonic() - client.last_check > 20:
+            await client.check_account()
+            checks = [asyncio.create_task(fn()) for fn in (client.refresh_limits, self.negotiate)]
+            try:
+                await asyncio.gather(*checks)
+            finally:
+                for job in checks:
+                    if not job.done():
+                        job.cancel()
+                await asyncio.gather(*checks, return_exceptions=True)
+        else:
+            await self.negotiate()
+        if not self.done and (not self.mic.gate or self.mic.gate()):
+            self.before_audio()
+            self.active = True
+            self.mic.paused = False
+            self.signal("ready", "")
+
+    async def negotiate(self):
+        self.tid = await _new_thread(self.client, self.rules)
         self.peer.addTrack(self.mic)
         self.channel = self.peer.createDataChannel("oai-events")
 
@@ -475,11 +512,6 @@ class Live:
         sdp = await asyncio.wait_for(self.answer, 11)
         await self.peer.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="answer"))
         await asyncio.wait_for(self.ready.wait(), 10)
-        if not self.done:
-            self.before_audio()
-            self.active = True
-            self.mic.paused = False
-            self.signal("ready", "")
 
     async def close(self):
         if self.done:

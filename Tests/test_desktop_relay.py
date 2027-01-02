@@ -40,6 +40,78 @@ class Route(unittest.TestCase):
             with self.subTest(text=msg):
                 self.assertEqual(desktop_request(msg), expected)
 
+    def test_personal_read_requests_are_routed_without_a_special_prefix(self):
+        for msg in (
+            "核对我的 GitHub 仓库列表。",
+            "请帮我查一下我在 Git Hub 上有哪些仓库",
+            "我在 GitHub 上有多少个仓库？",
+            "我的 GitHub 仓库有哪些",
+            "帮我列一下 GitHub 上的项目",
+            "查一下我今天的日程",
+            "查看我 Gmail 里的未读邮件",
+        ):
+            with self.subTest(msg=msg):
+                self.assertIsNotNone(desktop_request(msg))
+        for msg in (
+            "GitHub 仓库是什么？",
+            "怎么核对我的 GitHub 仓库列表",
+            "请不要核对我的 GitHub 仓库列表",
+            "查一下 GitHub 仓库是什么意思",
+            "删掉我的 GitHub 仓库",
+            "查看我的 GitHub 仓库列表，然后删除第一个",
+            "给第一个任务追加核对我的 GitHub 仓库列表",
+            "我说核对我的 GitHub 仓库列表这句话",
+            "新建任务，查一下我今天的日程",
+            "今天的天气怎么样？",
+            "帮我写一封邮件",
+        ):
+            with self.subTest(msg=msg):
+                self.assertIsNone(desktop_request(msg))
+
+    def test_github_counts_require_complete_attributed_plugin_results(self):
+        marker = "fixture"
+        repos = [
+            {"id": 1, "name": "example-one", "visibility": "public"},
+            {"id": 2, "name": "example-two", "visibility": "private"},
+        ]
+        call = {
+            "type": "mcpToolCall",
+            "server": "codex_apps",
+            "tool": "github.list_repositories_by_affiliation",
+            "arguments": {"page_size": 100, "page_offset": 0, "affiliation": "owner"},
+            "status": "completed",
+            "result": {"structuredContent": {"repositories": repos}},
+        }
+        row = turn(marker, state="inProgress")
+        row["items"].append(call)
+
+        def read():
+            return find_result([row], marker, summary_only=True)
+
+        self.assertIsNone(find_result([row], marker))
+        result = read()
+        self.assertIn("2", result)
+        self.assertIn("公开", result)
+        self.assertNotIn("example", result)
+        changed = dict(call)
+        for k, v in (
+            ("server", "external"),
+            ("status", "failed"),
+            ("tool", "github.search_repositories"),
+            ("arguments", {**call["arguments"], "page_size": 30}),
+            ("arguments", {**call["arguments"], "affiliation": "collaborator"}),
+            ("arguments", {**call["arguments"], "page_offset": 1}),
+            ("result", {"structuredContent": {"repositories": repos * 50}}),
+            ("result", {"structuredContent": {"repositories": [repos[0], repos[0]]}}),
+            ("result", {"structuredContent": {"repositories": [{"id": 3}]}}),
+            ("error", {"code": 500}),
+        ):
+            with self.subTest(field=k):
+                row["items"][-1] = {**changed, k: v}
+                self.assertIsNone(read())
+        row["items"][-1] = call
+        self.assertIsNone(find_result([row], "another", summary_only=True))
+
     def test_only_the_matching_completed_answer_is_spoken(self):
         k = str(uuid.uuid4())
         self.assertIsNone(find_result([turn("other")], k))
@@ -142,6 +214,58 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
         self.assertIn("未发送", await self.relay.start("查一下"))
         self.assertFalse(self.sent)
 
+    async def test_warm_channel_stays_pinned_and_never_opens_a_second_client(self):
+        warm = SimpleNamespace(
+            account_scope="owner",
+            check_account=AsyncMock(),
+            last_check=1e12,
+            rpc=AsyncMock(side_effect=self.rpc),
+        )
+        self.relay.voice_client = warm
+        self.answer.set()
+        self.assertIn("八十八", await self.relay.start("核对我的 GitHub 仓库列表"))
+        warm.check_account.assert_awaited_once()
+        self.tasks.ensure.assert_not_awaited()
+        self.assertEqual(
+            [v.args[0] for v in warm.rpc.await_args_list][:2], ["thread/list", "thread/queue/add"]
+        )
+        self.assertTrue(any(v.kwargs.get("itemsView") == "full" for v in warm.rpc.await_args_list))
+        warm.account_scope = "another"
+        self.assertIn("未发送", await self.relay.start("请核对我的 GitHub 仓库列表"))
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_warm_transport_cannot_choose_other_threads_or_start_turns(self):
+        from desktop_relay import BoundVoiceClient
+
+        c = BoundVoiceClient("/unused", self.tid)
+        c.request = AsyncMock(return_value={})
+        for method, params in (
+            ("thread/list", {"includedThreadIds": [self.tid]}),
+            ("thread/queue/add", {"threadId": str(uuid.uuid4())}),
+            ("turn/start", {"threadId": self.tid}),
+            ("thread/turns/list", {"threadId": "other"}),
+        ):
+            with self.assertRaises(BridgeError):
+                await c.rpc(method, **params)
+        c.request.assert_not_awaited()
+
+    async def test_late_result_can_be_queried_after_the_original_observer_timed_out(self):
+        self.relay.timeout = 0.015
+        await self.relay.start("核对我的 GitHub 仓库列表")
+        self.answer.set()
+        self.assertIn("八十八", await self.relay.start("刚才查的结果呢"))
+        self.assertEqual(len(self.sent), 1)
+        self.relay.clear()
+        self.assertFalse(self.relay.recent)
+        self.assertNotIn("八十八", self.relay.last)
+
+    async def test_no_full_history_of_an_unrelated_turn_while_request_is_queued(self):
+        self.relay.timeout = 0.018
+        await self.relay.start("核对我的 GitHub 仓库列表")
+        self.assertFalse(
+            any(c.kwargs.get("itemsView") == "full" for c in self.client.rpc.await_args_list)
+        )
+
     async def test_unknown_queue_outcome_never_retries(self):
         async def refuse(op, **kw):
             if op == "thread/queue/add":
@@ -208,6 +332,69 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
         self.assertIn("暂未收到", result)
         self.assertNotIn("八十八", result)
         self.assertEqual(len(self.sent), 1)
+
+    async def test_a_slow_desktop_job_announces_progress_then_reads_the_matched_result(self):
+        send = AsyncMock()
+        lane = TaskChannel(self.tasks, lambda *_: None, send, enabled=False)
+        lane.desktop = self.relay
+        lane.progress_after = 0.015
+        lane.input(True, False)
+        t = {"id": "slow", "role": "user", "transcript": "核对我的 GitHub 仓库列表"}
+        for k in ("turn.created", "turn.done", "turn.done"):
+            lane.packet({"type": k, "turn": t})
+        await asyncio.sleep(0.04)
+        self.assertTrue(lane.busy)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("仓库", self.sent[0]["input"][0]["text"])
+        self.assertEqual(send.await_count, 1)
+        self.assertNotIn("八十八", str(send.call_args))
+        self.answer.set()
+        await asyncio.gather(*tuple(lane.desktop_waits))
+        self.assertEqual(send.await_count, 2)
+        self.assertIn("八十八", str(send.call_args))
+        await lane.close()
+
+    async def test_followup_after_another_wake_uses_result_without_requeue(self):
+        self.answer.set()
+        await self.relay.start("核对我的 GitHub 仓库列表")
+        send = AsyncMock()
+        lane = TaskChannel(self.tasks, lambda *_: None, send, enabled=False)
+        lane.desktop = self.relay
+        lane.input(True, False)
+        t = {"id": "follow", "role": "user", "transcript": "刚才的结果呢？"}
+        for k in ("turn.created", "turn.done"):
+            lane.packet({"type": k, "turn": t})
+        await asyncio.gather(*tuple(lane.desktop_waits))
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("八十八", str(send.call_args))
+        await lane.close()
+
+    async def test_one_lookup_for_two_wakes_and_no_result_after_hangup(self):
+        one = self.relay.start("核对我的 GitHub 仓库列表")
+        await asyncio.sleep(0.015)
+        two = self.relay.start("核对我的 Github 仓库列表。")
+        self.assertIs(one, two)
+        self.answer.set()
+        self.assertIn("八十八", await two)
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_in_progress_question_gets_an_update_without_another_submission(self):
+        send = AsyncMock()
+        lane = TaskChannel(self.tasks, lambda *_: None, send, enabled=False)
+        lane.desktop = self.relay
+        lane.input(True, False)
+        for seq, speech in enumerate(["核对我的 GitHub 仓库列表", "刚才的结果呢"]):
+            t = {"id": str(seq), "role": "user", "transcript": speech}
+            for k in ("turn.created", "turn.done"):
+                lane.packet({"type": k, "turn": t})
+            await asyncio.sleep(0.018)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(send.await_count, 1)
+        self.assertNotIn("八十八", str(send.call_args))
+        self.answer.set()
+        await asyncio.gather(*tuple(lane.desktop_waits))
+        self.assertEqual(send.await_count, 2)
+        await lane.close()
 
     async def test_unattributed_or_partial_turns_never_submit(self):
         lane = TaskChannel(self.tasks, lambda *_: None, AsyncMock(), enabled=False)

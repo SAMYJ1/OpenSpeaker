@@ -143,6 +143,7 @@ class Engine:
             "handoff",
             "recallSent",
             "desktopCommand",
+            "desktopReply",
         ):
             self.emit(name, value)
             return

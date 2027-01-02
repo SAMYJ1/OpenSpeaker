@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 from agents import AcpClient, AgentSpec
 from bridge import Engine
-from desktop_relay import DesktopRelay, desktop_request
+from desktop_relay import BoundVoiceClient, DesktopRelay, desktop_request
 from echo import Duplex
 from handoff import Handoff, canonical
 from home_lan import Receiver
@@ -130,16 +130,22 @@ class Household:
             if (
                 self.hub.tasks.draft
                 or self.hub.tasks.pending
-                or (key == "user" and self.desktop and desktop_request(value))
+                or (
+                    key == "user"
+                    and self.desktop
+                    and desktop_request(value, recent=self.desktop.recent, aliases=self.aliases)
+                )
             ):
                 self.hub.dialogue.skip()
             else:
                 self.hub.dialogue.note(key, value)
         elif key == "recallSent":
             self.counts.record("recall", None)
-        elif key == "desktopCommand":
+        elif key in ("desktopCommand", "desktopReply"):
             self.counts.record(key, None)
             self.hub.dialogue.skip()
+        elif key == "state" and value == "speaking":
+            self.counts.record("speaking", None)
         elif key == "voiceEnd":
             self.counts.record("voiceEnd", None)
         elif key == "taskWorking" and value:
@@ -168,7 +174,11 @@ class Household:
             return
         if self.client:
             await self.client.close()
-        c = (TextClient if self.local else Codex)(Path(self.tmp.name))
+        folder = Path(self.tmp.name)
+        if self.desktop_id and not self.local:
+            c = BoundVoiceClient(folder, self.desktop_id)
+        else:
+            c = (TextClient if self.local else Codex)(folder)
         try:
             await c.open()
             if self.tasks:
@@ -189,6 +199,7 @@ class Household:
                         self.hub.tasks, self.desktop_id, c.account_scope, self.hub.send
                     )
                 self.desktop = self.hub.desktop
+                self.desktop.voice_client = c if isinstance(c, BoundVoiceClient) else None
         except BaseException:
             await c.close()
             raise
